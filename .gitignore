@@ -10,17 +10,13 @@ data/log
 data/sessions
 data/toolcalls
 新建文件夹
-
-# 回合快照/回收站运行时产物
 data/snapshots/
 data/trash/
-
-# 运行时产物（插件数据/临时POC/记忆快照）
 .bawcode/
 data/memory.json
-# 含明文 api_key，禁止入库；模板见 data/config.example.json
 data/config.json
 data/memory/Agent.md.bak
+data/memory/Agent.md.*.bak
 data/memory/global/
 data/memory/Projects/
 data/temp/
@@ -29,4 +25,17 @@ data/subagents/
 .qwen
 .bawcode
 data/allowlist
-data/config.json
+.tmp_welearn/
+data/bgtasks
+data/tmp
+exam_work
+supertest
+super_test
+bawcode.egg-info
+data/mcp/
+data/stat.json
+data/temp_key_recovery*.json
+data/temp_keyscan*.py
+data/workflows/runs/
+nw.png
+a.py
