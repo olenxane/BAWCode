@@ -730,12 +730,28 @@ def _register_commands(llm: LLM, session, config: Config, app) -> None:
 
     @commands.register("/clear-trash", hint="清空项目回收站（不可逆）", source="builtin")
     def _clear_trash(ctx, args):
-        count, size = snapshot_mod.clear_trash(ctx["config"], ctx["session"].project_id)
+        # 整树删除放后台线程：原子改名接管后命令即刻返回，完成时经回调写系统消息，
+        # render=False 由主线程帧循环统一渲染（与插件 runtime/notify 同范式）
+        app = ctx["app"]
+
+        def _done(count, size):
+            try:
+                from core.memory import get_session
+                session = get_session()
+                if session is None:
+                    return
+                session.add_message("system", f"回收站后台清理完成: 删除 {count} 项，释放 {size} 字节", type="help")
+                app.refresh_from_session(session, render=False)
+            except Exception as exc:
+                log.debug("回收站完成通知失败: %r", exc)
+
+        count = snapshot_mod.clear_trash_async(ctx["config"], ctx["session"].project_id, on_done=_done)
         if count:
-            _echo(ctx, f"回收站已清空: {count} 项，释放 {size} 字节")
+            _echo(ctx, f"回收站已接管 {count} 项，正在后台清理，完成后另行提示")
+            app.status = "回收站后台清理中"
         else:
             _echo(ctx, "回收站里没有东西")
-        ctx["app"].status = "回收站已清空" if count else "回收站为空"
+            app.status = "回收站为空"
         return True
 
     @commands.register("/plan", hint="查看计划", source="builtin")

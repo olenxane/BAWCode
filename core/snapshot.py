@@ -984,21 +984,111 @@ def trash_count(config, project_id: str) -> int:
     return sum(1 for p in trash.iterdir() if p.is_file())
 
 
-def clear_trash(config, project_id: str) -> Tuple[int, int]:
-    """/clear-trash：真正不可逆删除回收站内容；返回 (文件数, 释放字节)"""
-    trash = _trash_dir_for(config, project_id)
+# 垃圾整树删除放后台线程：先原子改名接管，回收站目录即刻清空不阻塞主线程。
+# 进程中途被杀时残留的接管目录下次清理时一并扫尾删除。
+_TRASH_CLEAR_LOCK = threading.Lock()
+_TRASH_CLEAR_SEQ = 0
+
+
+def _delete_trash_dir(directory: Path) -> Tuple[int, int]:
+    """逐条删除目录内容并尝试摘除目录本身，返回 (删除项数, 文件字节合计)"""
     count, total = 0, 0
-    if trash.is_dir():
-        for p in list(trash.iterdir()):
+    if directory.is_dir():
+        for p in list(directory.iterdir()):
             try:
-                if p.is_file():
+                if p.is_dir() and not p.is_symlink():
+                    shutil.rmtree(p, ignore_errors=True)
+                    count += 1
+                else:
                     total += p.stat().st_size
                     p.unlink()
                     count += 1
-                elif p.is_dir():
-                    shutil.rmtree(p, ignore_errors=True)
-                    count += 1
             except OSError as e:
                 log.warn("回收站清理失败 %s: %s", p, e)
+    try:
+        directory.rmdir()
+    except OSError:
+        pass
+    return count, total
+
+
+def _stage_trash(config, project_id: str) -> Tuple[Optional[Path], List[Path], int]:
+    """原子改名接管回收站内容，返回 (接管目录, 历史残留接管目录, 接管项数)；无可清内容时接管目录为 None"""
+    global _TRASH_CLEAR_SEQ
+    trash = _trash_dir_for(config, project_id)
+    parent = trash.parent
+    with _TRASH_CLEAR_LOCK:
+        _TRASH_CLEAR_SEQ += 1
+        seq = _TRASH_CLEAR_SEQ
+    staging = parent / f"{trash.name}.clearing-{time.strftime('%Y%m%d-%H%M%S')}-{seq}"
+    leftovers = []
+    if parent.is_dir():
+        for entry in parent.iterdir():
+            if entry.name != staging.name and entry.name.startswith(f"{trash.name}.clearing-"):
+                leftovers.append(entry)
+    moved = False
+    if trash.is_dir():
+        try:
+            trash.rename(staging)
+            moved = True
+        except OSError as e:
+            log.warn("回收站整目录接管失败，改逐条搬移 %s: %s", trash, e)
+    if not moved and trash.is_dir():
+        staging.mkdir(parents=True, exist_ok=True)
+        n = 0
+        for p in list(trash.iterdir()):
+            try:
+                p.rename(staging / p.name)
+                n += 1
+            except OSError as e:
+                log.warn("回收站搬移失败 %s: %s", p, e)
+        moved = n > 0
+        if n == 0:
+            try:
+                staging.rmdir()
+            except OSError:
+                pass
+    if not moved:
+        return None, leftovers, 0
+    count = sum(1 for _ in staging.iterdir())
+    return staging, leftovers, count
+
+
+def _clear_trash_worker(directories: List[Path], on_done) -> None:
+    count, total = 0, 0
+    for directory in directories:
+        c, t = _delete_trash_dir(directory)
+        count += c
+        total += t
+    log.info("回收站已清空: %d 项，%d 字节", count, total)
+    if on_done is not None:
+        try:
+            on_done(count, total)
+        except Exception as e:
+            log.warn("回收站清理完成回调失败: %s", e)
+
+
+def clear_trash(config, project_id: str) -> Tuple[int, int]:
+    """/clear-trash：真正不可逆删除回收站内容；返回 (文件数, 释放字节)"""
+    staging, leftovers, _ = _stage_trash(config, project_id)
+    count, total = 0, 0
+    for directory in ([staging] if staging is not None else []) + leftovers:
+        c, t = _delete_trash_dir(directory)
+        count += c
+        total += t
     log.info("回收站已清空: %d 项，%d 字节", count, total)
     return count, total
+
+
+def clear_trash_async(config, project_id: str, on_done=None) -> int:
+    """/clear-trash 异步版：原子改名接管后立即返回，整树删除放后台线程。
+    返回接管项数（0 表示回收站为空）；on_done(count, total_bytes) 在删除完成后回调。"""
+    staging, leftovers, count = _stage_trash(config, project_id)
+    directories = ([staging] if staging is not None else []) + leftovers
+    if not directories:
+        return 0
+    t = threading.Thread(
+        target=_clear_trash_worker, args=(directories, on_done), daemon=True, name="bawcode-trash-clear"
+    )
+    t.start()
+    return count
