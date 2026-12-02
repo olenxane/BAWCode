@@ -295,8 +295,8 @@ def tool_loop(turn: TurnContext, extra_system: Optional[str], max_rounds: int, m
             )
 
             def _payload_maintenance():
-                """413 缩图仍超限时：执行一次回合间维护并返回重装配的消息（同 build_messages 层级）"""
-                session.mid_turn_maintenance()
+                """413 缩图仍超限时：紧急维护（standard 冻结让位，含常规剥离）并重装配消息"""
+                session.mid_turn_maintenance(emergency=True)
                 return session.build_messages(extra_system=extra_system, tools=tool_defs, model=model)
 
             response = llm.chat(

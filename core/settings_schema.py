@@ -188,11 +188,28 @@ def _read_system_prompt(config):
     return name or "默认"
 
 
+_CTX_MODE_LABELS = ("0 standard", "1 aggressive", "2 extreme")
+
+
+def _read_ctx_mode(config):
+    """上下文优化模式读取：配置存 0/1/2（兼容旧布尔），面板显示带标签选项"""
+    raw = ((config.data or {}).get("context") or {}).get("aggressive_optimization", 0)
+    if isinstance(raw, bool):
+        num = 2 if raw else 0
+    else:
+        try:
+            num = int(str(raw).strip()[:1] or "0")
+        except (TypeError, ValueError):
+            num = 0
+    return _CTX_MODE_LABELS[min(max(num, 0), 2)]
+
+
 special_read: Dict[str, Callable] = {
     "mode": _read_mode,
     "active_model_name": _read_active_model,
     "log_level": _read_log_level,
     "persona": _read_system_prompt,
+    "aggressive_optimization": _read_ctx_mode,
 }
 
 
@@ -251,6 +268,22 @@ def _write_system_prompt(config, raw) -> bool:
     return True
 
 
+def _write_ctx_mode(config, raw) -> bool:
+    """上下文优化模式写入：面板传带标签选项（"1 aggressive"），落库存整数 0/1/2；
+    兼容旧布尔/整数直写（存量调用方与测试的写入语义）"""
+    if isinstance(raw, bool):
+        num = 2 if raw else 0
+    else:
+        try:
+            num = int(str(raw).strip()[:1] or "")
+        except (TypeError, ValueError):
+            return False
+    if num not in (0, 1, 2):
+        return False
+    config.data.setdefault("context", {})["aggressive_optimization"] = num
+    return True
+
+
 special_write: Dict[str, Callable] = {
     "mode": _write_mode,
     "font_size": _write_font_size,
@@ -258,4 +291,5 @@ special_write: Dict[str, Callable] = {
     "active_model_name": _write_active_model,
     "default_shell": _write_default_shell,
     "persona": _write_system_prompt,
+    "aggressive_optimization": _write_ctx_mode,
 }

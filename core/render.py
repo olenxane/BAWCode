@@ -1586,7 +1586,18 @@ class RenderMixin(UiState):
                     default_expanded=False,
                     summary=_oneline(item.get("task") or "", 40),
                 )
-                for i, tm in enumerate(item.get("trace") or []):
+                trace_msgs = item.get("trace")
+                if not trace_msgs and item.get("record_path"):
+                    # trace 不内嵌会话文件（体积/序列化开销）：展开时按记录指针惰性读盘，
+                    # 读回后写回 item 缓存，同节点只读一次；文件缺失降级为空轨迹
+                    try:
+                        rdata = json.loads(Path(str(item["record_path"])).read_text(encoding="utf-8"))
+                        trace_msgs = rdata.get("messages") or []
+                    except (OSError, ValueError) as exc:
+                        log.debug("子代理轨迹读盘失败 #%s: %r", sid, exc)
+                        trace_msgs = []
+                    item["trace"] = trace_msgs
+                for i, tm in enumerate(trace_msgs or []):
                     if not isinstance(tm, dict):
                         continue
                     t_role = tm.get("role")
@@ -2556,14 +2567,18 @@ class RenderMixin(UiState):
                 else:
                     text = hint
                 body = f" {frame} {text}"
-            # 用时/token 附加文案接在轮换文案之后（同一行），不再落到输入框下方
+            # 用时/token 附加文案接在轮换文案之后（同一行），不再落到输入框下方。
+            # 整体预算：body/suffix 配额之和须严格 < w——分段各自裁剪时两段配额
+            # 都可能用满 w 而使拼接超宽，inline 下超宽折行会让 live_h 记账失真
+            # （erase 漏行、spinner 残行滚进 scrollback）
             if suffix:
-                seg = (
-                    self.c("warn") + _clip(body, max(0, w - _display_width(suffix)))
-                    + self.c("dim") + _clip(suffix, max(0, w - _display_width(body) - 1))
-                )
+                # suffix 先裁到 w-1（留 1 列防贴边折行），body 再按剩余宽度裁；
+                # 两段拼接严格 < w，不依赖调用方预留余量
+                suffix_clip = _clip(suffix, max(1, w - 1))
+                body_clip = _clip(body, max(0, w - _display_width(suffix_clip) - 1))
+                seg = self.c("warn") + body_clip + self.c("dim") + suffix_clip
             else:
-                seg = self.c("warn") + _clip(body, w)
+                seg = self.c("warn") + _clip(body, max(1, w - 1))
             lines.append(_pad(_clip_keep_ansi(seg, w), w) + self.RESET)
         else:
             lines.append("")

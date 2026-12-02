@@ -122,6 +122,11 @@ def default_config() -> dict:
             "compress_summary_ratio": 0.06,
             # 压缩后的目标水位占可用输入预算的比例；尾段预算同时受 compress_keep_recent_tokens 限制
             "compress_target_ratio": 0.45,
+            # 分级压缩触发水位：L1 轻微清理=批量剥离最老未保护工具结果；L2 部分压缩=最老一半轮次增量压缩为追加摘要；L3 全量压缩=压缩到目标水位
+            "compress_light_ratio": 0.70,
+            "compress_partial_ratio": 0.85,
+            # 部分压缩每次压缩最老轮次的比例
+            "compress_partial_oldest_fraction": 0.5,
         },
         # 上下文管理(core/toolstore.py + memory.finalize_turn):
         # tool_whitelist 内的白名单工具调用历史有更长的生命周期，当白名单工具调用累计到达一定 token 时
@@ -136,17 +141,19 @@ def default_config() -> dict:
                 "read_memory",
                 "rag_search",
                 "read",
-                "edit_file",
                 "write",
+                "edit_file",
                 "task",
             ],
             "whitelist_budget_tokens": 32768,
             "inline_limit_tokens": 4096,
             "large_tools": ["read", "search", "write", "edit_file", "load_skill", "webfetch"],
-            "inline_limit_tokens_large": 32768,
+            "inline_limit_tokens_large": 4096,
             "persist_dir": "data/toolcalls",
             "strip_keep_recent": 6,
-            "aggressive_optimization": False,
+            # 上下文优化模式：0=standard（历史字节冻结，仅在压缩分级处稀疏批量清理，缓存友好）
+            # 1=aggressive（回合末滑动窗口剥离，原默认行为）2=extreme（每次请求前完整整理，原激进模式）
+            "aggressive_optimization": 0,
             "aggressive_keep_tool_rounds": 12,
             # 回合中维护（memory.mid_turn_maintenance）：每次 LLM 请求前剥离保护集外的旧工具输出；保护口径独立于回合末
             "mid_turn_maintenance": True,
@@ -636,6 +643,16 @@ class Config:
         for name in ("read", "edit_file", "write"):
             if name not in whitelist:
                 whitelist.append(name)
+        # aggressive_optimization 归一化为 0/1/2 枚举；存量布尔迁移 true→2(extreme) false→0(standard)；
+        # 设置面板写入的形如 "1 aggressive" 的带标签选项取首位数字
+        raw_mode = ctx_cfg.get("aggressive_optimization", 0)
+        if isinstance(raw_mode, bool):
+            ctx_cfg["aggressive_optimization"] = 2 if raw_mode else 0
+        else:
+            try:
+                ctx_cfg["aggressive_optimization"] = min(max(int(str(raw_mode).strip()[:1] or "0"), 0), 2)
+            except (TypeError, ValueError):
+                ctx_cfg["aggressive_optimization"] = 0
         # 旧人格库键位迁移：active_persona→active_system_prompt（新键已非空则旧值作废）；
         # personas_dir 仅作 ensure_system_prompt_library 的迁移来源保留，自定义目录改挂 system_prompt_dir
         prompt_cfg = self.data.get("prompt")

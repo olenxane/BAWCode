@@ -735,10 +735,13 @@ def request_mode_switch(mode: str, reason: str = "") -> str:
     name="read",
     description=(
         "Read a file. Text files come back with line-number prefixes; use the "
-        "numbers to anchor edit_file. Long files are paged via offset/limit, and "
-        "each read registers the file baseline required before edit_file or "
-        "positional write. Image files (png/jpg/jpeg/gif/webp/bmp) are returned "
-        "as pictures you can see"
+        "numbers to anchor edit_file. For large files, do NOT pull the whole file "
+        "at once: read the first 100-200 lines to grasp the structure, then use "
+        "offset/limit to read only the specific sections you need (80-200 lines "
+        "at a time) - full-file reads are truncated and waste context. Each read "
+        "registers the file baseline required before edit_file or positional "
+        "write. Image files (png/jpg/jpeg/gif/webp/bmp) are returned as pictures "
+        "you can see"
     ),
     usage="read <file_path> [offset] [limit]",
     schema={
@@ -754,7 +757,7 @@ def request_mode_switch(mode: str, reason: str = "") -> str:
             },
             "limit": {
                 "type": "integer",
-                "description": "Max number of lines to return; omit to read to the end (text files only)",
+                "description": "Max number of lines to return; prefer 80-200 for targeted section reads instead of whole-file reads (text files only)",
             },
         },
         "required": ["file_path"],

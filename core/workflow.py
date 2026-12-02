@@ -1215,7 +1215,7 @@ def _workflow_worker(task: dict, record: dict, directory: Path, record_path: Opt
                     subagent_id=task_id,
                     subagent_role=record.get("role"),
                     status=status,
-                    trace=trace_messages,
+                    record_path=str(record_path or ""),
                 )
             except Exception as exc:
                 log.warn("工作流实例 #%s 会话节点写入失败: %r", task_id, exc)

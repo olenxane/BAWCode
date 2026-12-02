@@ -3,7 +3,7 @@
 上下文管理机制：
     1. 行内限额 + 结果外置
         每次工具调用生成call_id，description（目的概述），随消息保存
-        单条结果有行内 token 上限：普通工具4096tok，读写工具为32k
+        单条结果有行内 token 上限：普通工具与大型工具（读写等）均默认4096tok（context.inline_limit_tokens_large 可调）
         超限部分写入data/toolcalls/{project_id}/{session_id}/，行内只保留部分未截断头部内容和剥离文件指针，在需要时模型可回读
     2. 回合中轻量维护
         在每次llm请求前进行的轻量级上下文维护，仅保留部分调用历史，保留的部分为：
@@ -20,6 +20,7 @@
     4. LLM上下文压缩
         达到压缩阈值时触发
         """
+import copy
 import hashlib
 import html
 import json
@@ -45,6 +46,26 @@ _ROOT = Path(__file__).resolve().parent.parent
 
 # 工具结果视为"已是简明记录"的长度阈值：拒绝原因/短错误不再剥离改写
 _CONCISE_CONTENT_CHARS = 128
+
+# 上下文优化模式枚举（config.context.aggressive_optimization）
+CTX_MODE_STANDARD = 0    # 历史字节冻结：不做逐回合滑动剥离，仅压缩分级处稀疏批量清理（缓存友好）
+CTX_MODE_AGGRESSIVE = 1  # 回合末滑动窗口剥离（原默认行为）
+CTX_MODE_EXTREME = 2     # 每次请求前完整整理（原激进模式，无限 token 场景的性能优先取向）
+
+
+def ctx_mode_of(config) -> int:
+    """读取上下文优化模式"""
+    raw = ((getattr(config, "data", None) or {}).get("context") or {}).get("aggressive_optimization", 0)
+    if isinstance(raw, bool):
+        return CTX_MODE_EXTREME if raw else CTX_MODE_STANDARD
+    aliases = {"基础": 0, "激进": 1, "极端": 2, "standard": 0, "aggressive": 1, "extreme": 2}
+    hit = aliases.get(str(raw).strip(), aliases.get(str(raw).strip().lower()))
+    if hit is not None:
+        return hit
+    try:
+        return min(max(int(str(raw).strip()[:1] or "0"), 0), 2)
+    except (TypeError, ValueError):
+        return CTX_MODE_STANDARD
 
 # ----- 多模态消息（tool 结果可携带本地图片，content 用 OpenAI 数组形态） -----
 
@@ -341,9 +362,9 @@ class Memory:
         self.whitelist_budget_tokens = int(ctx_cfg.get("whitelist_budget_tokens", 32768))
         self.inline_limit_tokens = int(ctx_cfg.get("inline_limit_tokens", 4096))
         self.large_tools = set(ctx_cfg.get("large_tools") or ["read", "write", "edit_file"])
-        self.inline_limit_tokens_large = int(ctx_cfg.get("inline_limit_tokens_large", 32768))
+        self.inline_limit_tokens_large = int(ctx_cfg.get("inline_limit_tokens_large", 4096))
         self.strip_keep_recent = int(ctx_cfg.get("strip_keep_recent", 6))
-        self.aggressive_optimization = bool(ctx_cfg.get("aggressive_optimization", False))
+        self.aggressive_optimization = ctx_mode_of(config) == CTX_MODE_EXTREME
         self.aggressive_keep_tool_rounds = int(ctx_cfg.get("aggressive_keep_tool_rounds", 12))
         self.mid_turn_maintenance_enabled = bool(ctx_cfg.get("mid_turn_maintenance", True))
         self.mid_turn_keep_tool_rounds = int(ctx_cfg.get("mid_turn_keep_tool_rounds", 12))
@@ -368,6 +389,9 @@ class Memory:
         self._context_reset = None
         self._llm_fn: Optional[Callable[[str], str]] = None
         self._dirty = False  # 有未落盘变更（自动保存节流门控，save_session 成功后复位）
+        # 出站序列化缓存：消息 id → (消息对象, 修订计数, 映射结果)；对象修订号（_rev）在
+        # 剥离/参数压缩/思考打标等就地改写时递增，未变化的历史命中缓存免重复 json 解析
+        self._api_cache: Dict[int, tuple] = {}
         self.messages: List[dict] = []
         self.plan = {
             "title": "",
@@ -1020,7 +1044,7 @@ class Memory:
         self.strip_call_args_min_chars = max(0, int(ctx_cfg.get("strip_call_args_min_chars", 512)))
         self.evict_protected_overflow = bool(ctx_cfg.get("evict_protected_overflow", True))
 
-    def mid_turn_maintenance(self) -> None:
+    def mid_turn_maintenance(self, emergency: bool = False) -> None:
         """回合中工具结果维护：每次 LLM 请求前收敛早期的工具输出，防止单回合内上下文无界膨胀
 
         保护集：
@@ -1031,13 +1055,15 @@ class Memory:
         - 当前回合（最后一条 user 之后）的 write/delete_file 结果
         白名单超预算的最老未保护结果同样外置。
         思考滑窗（mid_turn_keep_thinking_rounds）独立于上述保护集：只保留最近 N 条
-        assistant 思考出站，更旧的打 thinking_stripped 标仅留档。"""
+        assistant 思考出站，更旧的打 thinking_stripped 标仅留档。
+        emergency=True 为 413 兜底路径：standard 的冻结让位于救命，执行完整维护（含常规剥离）。"""
         if not self.messages:
             return
         ctx_cfg = (getattr(self.config, "data", None) or {}).get("context") or {}
-        self.aggressive_optimization = bool(ctx_cfg.get("aggressive_optimization", False))
+        mode = ctx_mode_of(self.config)
+        self.aggressive_optimization = mode == CTX_MODE_EXTREME
         self.mid_turn_maintenance_enabled = bool(ctx_cfg.get("mid_turn_maintenance", self.mid_turn_maintenance_enabled))
-        if not self.mid_turn_maintenance_enabled:
+        if not self.mid_turn_maintenance_enabled and not emergency:
             return
         self.aggressive_keep_tool_rounds = int(ctx_cfg.get("aggressive_keep_tool_rounds", 12))
         self.mid_turn_keep_tool_rounds = int(ctx_cfg.get("mid_turn_keep_tool_rounds", self.mid_turn_keep_tool_rounds))
@@ -1074,23 +1100,19 @@ class Memory:
                 ):
                     stripped += 1
                 continue
-            if index in protected:
+            # 回合中不做常规剥离：非图片结果的剥离延迟到回合末 finalize_turn
+            # （回合边界缓存本就断开，零作废成本）；413 紧急兜底解除本限制——
+            # 请求发不出去时收缩比缓存更重要
+            if not emergency:
                 continue
-            # 激进模式下 read/write 先于白名单判定：白名单工具的超龄结果按预算外置兜底，
-            # 与回合末 finalize_turn 的分支顺序一致
-            if self.aggressive_optimization and tool_name in ("read", "write"):
-                prefix = "已省略·较早读取" if tool_name == "read" else "已省略·较早写入"
-                if self._strip_tool_message(message, prefix=prefix, force=True):
-                    stripped += 1
+            if index in protected or tool_name in self.tool_whitelist:
                 continue
-            if tool_name in self.tool_whitelist:
-                continue
-            if self._strip_tool_message(message, prefix="已省略"):
+            if self._strip_tool_message(message, prefix="已省略·超限收敛", force=True):
                 stripped += 1
         evicted = self._evict_whitelist_overflow(model, protected_indexes=protected)
         if stripped or evicted:
             log.info(
-                "回合中维护: 剥离工具记录%d条 白名单外置%d条（保护最近%d轮；每文件最近%d次读取）",
+                "回合中维护: 剥离图片记录%d条 白名单外置%d条（保护最近%d轮；每文件最近%d次读取）",
                 stripped, evicted, self.mid_turn_keep_tool_rounds,
                 self.mid_turn_keep_reads_per_file,
             )
@@ -1110,6 +1132,7 @@ class Memory:
         stripped = 0
         for index in indexes[:-keep]:
             self.messages[index]["thinking_stripped"] = True
+            self.messages[index]["_rev"] = int(self.messages[index].get("_rev") or 0) + 1
             stripped += 1
         if stripped:
             log.info("回合中维护: 思维链剥离%d条（保留最近%d条思考）", stripped, keep)
@@ -1163,12 +1186,14 @@ class Memory:
         return set(images[-keep:]) if keep else set()
 
     def finalize_turn(self) -> None:
-        """回合末工具结果维护：普通模式按白名单/最近消息规则剥离；激进模式额外按
-        工具轮次、read 文件路径和本轮 write 规则整理。thinking 字段同样在回合末剥离。"""
+        """回合末工具结果维护：aggressive 模式按白名单/最近消息规则剥离；extreme 模式额外按
+        工具轮次、read 文件路径和本轮 write 规则整理；standard 模式不做常规滑动剥离
+        （历史字节冻结，仅图片超龄与白名单超预算两类批量兜底）。thinking 字段同样在回合末剥离。"""
         if not self.messages:
             return
         ctx_cfg = (getattr(self.config, "data", None) or {}).get("context") or {}
-        self.aggressive_optimization = bool(ctx_cfg.get("aggressive_optimization", False))
+        mode = ctx_mode_of(self.config)
+        self.aggressive_optimization = mode == CTX_MODE_EXTREME
         self.aggressive_keep_tool_rounds = int(ctx_cfg.get("aggressive_keep_tool_rounds", 12))
         self.tool_whitelist = set(ctx_cfg.get("tool_whitelist", self.tool_whitelist) or [])
         self.whitelist_budget_tokens = int(ctx_cfg.get("whitelist_budget_tokens", self.whitelist_budget_tokens))
@@ -1200,11 +1225,14 @@ class Memory:
                 continue
             tool_name = message.get("tool_name")
             if message.get("image_read"):
-                # 图片只受张数规则保护：不吃尾部条数/白名单，两种模式一致
+                # 图片只受张数规则保护（不吃尾部条数/白名单），全模式一致：原图驻留成本过高
                 if index not in protected_images and self._strip_tool_message(
                     message, prefix="已省略·较早图片", force=True
                 ):
                     stripped += 1
+                continue
+            if mode == CTX_MODE_STANDARD:
+                # standard：常规工具结果不做逐回合滑动剥离，历史字节冻结保缓存
                 continue
             if self.aggressive_optimization and tool_name in ("read", "write"):
                 if index in aggressive_protected:
@@ -1231,11 +1259,12 @@ class Memory:
                 and not message.get("thinking_stripped")
             ):
                 message["thinking_stripped"] = True
+                message["_rev"] = int(message.get("_rev") or 0) + 1
                 think_stripped += 1
         if stripped or evicted or think_stripped:
             log.info(
-                "回合末维护: 剥离工具记录%d条 白名单外置%d条 思维链剥离%d条（保护最近%d条；激进保护%d轮）",
-                stripped, evicted, think_stripped, self.strip_keep_recent,
+                "回合末维护: 剥离工具记录%d条 白名单外置%d条 思维链剥离%d条（模式%d 保护最近%d条；激进保护%d轮）",
+                stripped, evicted, think_stripped, mode, self.strip_keep_recent,
                 self.aggressive_keep_tool_rounds if self.aggressive_optimization else 0,
             )
 
@@ -1355,17 +1384,61 @@ class Memory:
             digest = self._result_digest(
                 source_text, message.get("exit_code"), message.get("exit_status") or exit_status,
             )
-        if digest:
+        is_plain_read = (
+            message.get("tool_name") == "read" and message.get("file_path") and not message.get("image_read")
+        )
+        if digest and not is_plain_read:
             parts.append(f"[结果摘要] {digest}")
+        if is_plain_read:
+            # read 剥离升级为路标而非摘要：行数+结构锚点+新鲜度+窄读指引。
+            # 通用首末行摘要对代码文件没有锚定价值（edit_file 用不了），是重读循环的成因
+            source = text
+            if message.get("persist_path"):
+                persisted = toolstore.read_persisted_content(
+                    self.config, self.project_id, self.session_id, message["persist_path"],
+                )
+                if persisted:
+                    source = persisted
+            src_lines = source.splitlines()
+            # 文件总行数取 read 输出的元数据头（窄读/截断时片段行数不代表文件规模）：
+            # "[第 a-b 行 / 共 N 行]" 与 "[已截断：共 N 行…]"；无头（整读或外置原文）退回行数
+            file_total = 0
+            if src_lines:
+                hm = re.search(r"共\s*(\d+)\s*行", src_lines[0])
+                if hm and src_lines[0].startswith("["):
+                    file_total = int(hm.group(1))
+            if not file_total:
+                file_total = len(src_lines)
+            anchors = []
+            for ln, line in enumerate(src_lines, 1):
+                if ln == 1 and line.startswith("["):
+                    continue
+                # read 输出带 "   N| " 行号前缀：优先取真实文件行号（截断读取时自行数行会错位）
+                lm = re.match(r"\s*(\d+)\|\s?(.*)$", line)
+                file_ln, text_line = (int(lm.group(1)), lm.group(2)) if lm else (ln, line)
+                stripped_line = text_line.strip()
+                m = re.match(r"(?:def|class|async def)\s+(\w+)", stripped_line)
+                is_md = str(message.get("file_path") or "").lower().endswith((".md", ".markdown", ".rst", ".txt"))
+                hm2 = re.match(r"#{1,3}\s+(.{1,30})", stripped_line) if is_md else None
+                if m and not text_line.startswith((" ", "\t")):
+                    anchors.append(f"L{file_ln}:{m.group(1)}")
+                elif hm2:
+                    anchors.append(f"L{file_ln}:{hm2.group(1).strip()}")
+                if len(anchors) >= 14:
+                    anchors.append("…")
+                    break
+            parts.append(f"[{file_total}行]")
+            if anchors:
+                parts.append("结构: " + " ".join(anchors))
+            parts.append(f"[{toolstore.ledger_fresh_hint(Path(message['file_path']))}]")
+            parts.append("[取用: 编辑前按需 read(offset=起始行,limit=80) 窄读该段即可，勿全量重读]")
         if message.get("tool_call_id"):
             parts.append(f"call_id={message['tool_call_id']}")
         if message.get("persist_path"):
             parts.append(f"完整输出: {message['persist_path']}")
-        if message.get("tool_name") == "read" and message.get("file_path") and not message.get("image_read"):
-            # 剥离后的 read 记录升级为状态路标：模型据此判断可否直接 edit_file，免一次试探
-            parts.append(f"[{toolstore.ledger_fresh_hint(Path(message['file_path']))}]")
         message["content"] = " ".join(parts)
         message["stripped"] = True
+        message["_rev"] = int(message.get("_rev") or 0) + 1  # 出站缓存失效标记
         self._compact_call_arguments(call, message)
         return True
 
@@ -1404,6 +1477,11 @@ class Memory:
             return False
         call["arguments"] = compacted
         call["args_compacted"] = True
+        # 调用体挂在 assistant 消息里：其出站字节变了，同步失效该消息的缓存
+        for owner in self.messages:
+            if owner.get("role") == "assistant" and call in (owner.get("tool_calls") or []):
+                owner["_rev"] = int(owner.get("_rev") or 0) + 1
+                break
         return True
 
     def _evict_protected_overflow(self, model: Optional[str], need_tokens: int) -> int:
@@ -1439,11 +1517,19 @@ class Memory:
         return evicted
 
     def _evict_whitelist_overflow(self, model: str, protected_indexes=None) -> int:
-        """白名单工具历史会话累计超预算时，最老的未保护结果先外置"""
+        """白名单工具历史会话累计超预算时驱逐未保护结果。
+
+        驱逐是一次回溯性字节变更：被改写消息之后的历史缓存全部作废，每次事件的
+        成本与释放量无关、频次才是主成本——超线后一次性驱到预算一半水位（批量滞后），
+        事件内按体积降序（用最少条数凑够释放量，小回执不值得一次缓存作废），
+        需要释放的量低于最小门禁时跳过等积累。"""
         protected_indexes = protected_indexes or set()
         budget = self.whitelist_budget_tokens
         if budget <= 0:
             return 0
+        ctx_cfg = self._context_cfg()
+        hysteresis = min(max(float(ctx_cfg.get("whitelist_evict_hysteresis", 0.5)), 0.1), 0.9)
+        min_release = int(ctx_cfg.get("evict_min_release_tokens", 2048))
         entries = []
         for index, message in enumerate(self.messages):
             if (
@@ -1468,9 +1554,18 @@ class Memory:
         total = sum(tokens for _, tokens in entries) + protected_total
         if total <= budget:
             return 0
+        target = int(budget * hysteresis)
+        # 受保护部分单独就超过目标水位时：驱逐全部未保护项也达不了标，
+        # 驱逐量零贡献只白白作废缓存，直接不动历史
+        if protected_total >= target:
+            return 0
+        need = total - target
+        if need < min_release:
+            return 0
         evicted = 0
-        for index, tokens in entries:
-            if total <= budget:
+        # 体积降序：凑够目标水位所需的最少条数
+        for index, tokens in sorted(entries, key=lambda e: -e[1]):
+            if total <= target:
                 break
             message = self.messages[index]
             if self._strip_tool_message(message, prefix="白名单外置"):
@@ -1680,6 +1775,116 @@ class Memory:
             log.warn("压缩归档写入失败，历史保持不变: %s", e)
             return None
 
+    def _summarize_segment(
+        self,
+        old_segment: List[dict],
+        llm_fn: Optional[Callable[[str], str]],
+        external_handler=None,
+        prior_summaries: Optional[List[dict]] = None,
+    ) -> tuple:
+        """压缩器调用+校验公共段：返回 (summary_msg, summary_text, summary_tokens)，失败 ("", "", 0)。
+
+        prior_summaries 为追加式摘要链下已存在的摘要消息：其 XML 正文先于新增历史喂给压缩器，
+        压缩器据此产出涵盖"旧摘要+新增段"的新摘要——输入从 O(全部历史) 降为 O(摘要+增量)。"""
+        old_tokens = self._count_tokens(old_segment)
+        history_text = self._summary_history_text(old_segment)
+        prior_texts = []
+        for message in prior_summaries or []:
+            body = str(message.get("content") or "")
+            # 剥掉注入壳（[上下文压缩摘要] 前缀与归档指针尾注），只留 XML 正文
+            body = re.sub(r"^\[上下文压缩摘要[^\]]*\]\s*", "", body)
+            body = re.sub(r"\n\n\[完整历史已归档:[^\]]*\]\s*$", "", body)
+            if body.strip():
+                prior_texts.append(body.strip())
+        if prior_texts:
+            history_text = (
+                "## 既有摘要（此前历史的压缩结果，按时间先后排列，将其与新增历史合并为一份新摘要）\n"
+                + "\n\n".join(prior_texts)
+                + "\n\n## 新增对话历史\n"
+                + history_text
+            )
+        summary = hooks.call_user_participating(
+            "memory_compress",
+            {"action": "compress", "history": history_text},
+            handler=external_handler,
+            default=None,
+        )
+        if isinstance(summary, dict) and summary.get("summary"):
+            summary = summary["summary"]
+        structured = None
+        if isinstance(summary, str) and summary.strip():
+            structured = parse_required_snapshot(summary)
+        if not (isinstance(summary, str) and summary.strip()):
+            if llm_fn is None:
+                self._compress_fail("无钩子结果且未注入 llm_fn")
+                return "", "", 0
+            # 软目标：旧段 token 的固定比例，下限 300，上限取 compress_summary_max_tokens
+            target = min(
+                self.compress_summary_max_tokens,
+                max(300, int(old_tokens * getattr(self, "compress_summary_ratio", 0.06))),
+            )
+            prompt = (
+                prompt_loader.get_compress_prompt(target, config=self.config)
+                + "\n\n## 对话历史\n"
+                + history_text
+            )
+            try:
+                summary = llm_fn(prompt)
+            except SummaryCallError as e:
+                self._compress_fail(f"摘要 LLM 调用失败 ({e})")
+                return "", "", 0
+            except Exception as e:
+                self._compress_fail(f"摘要 LLM 调用异常 ({e})")
+                return "", "", 0
+            structured = parse_required_snapshot(summary)
+            if structured is None:
+                # 结构校验失败重试一次；仍失败走 _compress_fail 熔断，不可解析的摘要绝不入库
+                try:
+                    retry_summary = llm_fn(prompt + _COMPRESS_RETRY_HINT)
+                except Exception as e:
+                    self._compress_fail(f"摘要重试 LLM 调用异常 ({e})")
+                    return "", "", 0
+                retry_structured = parse_required_snapshot(retry_summary)
+                if retry_structured is not None:
+                    summary, structured = retry_summary, retry_structured
+            if structured is None:
+                self._compress_fail("摘要无法解析为完整 state_snapshot 结构（已重试一次）")
+                return "", "", 0
+
+        # 钩子提供的纯文本摘要保持既有契约（非结构化但可用）；LLM 路径必为结构化
+        summary_text = structured["xml"] if structured is not None else summary.strip()
+        if len(summary_text.strip()) < 50:
+            self._compress_fail("摘要为空或过短")
+            return "", "", 0
+        if structured is not None and self._summary_is_self_referential(summary_text, history_text):
+            self._compress_fail("摘要疑似复述压缩器指令，历史保持不变")
+            return "", "", 0
+        from core import tokens as tokenmod
+
+        model = getattr(self.config, "model_name", "") or ""
+        try:
+            summary_tokens = tokenmod.count_tokens(summary_text, model)
+        except Exception:
+            summary_tokens = max(1, len(summary_text) // 2)
+        if summary_tokens > self.compress_summary_max_tokens:
+            self._compress_fail(
+                f"摘要 {summary_tokens} token 超过上限 {self.compress_summary_max_tokens}"
+            )
+            return "", "", 0
+        summary_msg = {
+            "role": "system",
+            "content": f"[上下文压缩摘要]\n{summary_text}",
+            "type": "summary",
+            "metadata": {
+                "compressed_at": datetime.now().isoformat(timespec="seconds"),
+                "archived_messages": len(old_segment),
+                "structured": structured is not None,
+            },
+        }
+        if structured is not None:
+            summary_msg["sections"] = structured["sections"]
+        return summary_msg, summary_text, summary_tokens
+
     def compress(
         self,
         llm_fn: Optional[Callable[[str], str]] = None,
@@ -1689,10 +1894,7 @@ class Memory:
         """上下文压缩：旧段 LLM 结构化摘要 + 保留预算内最近轮次原文
 
         管线：按轮次边界切尾（预算取 keep_recent_tokens，缺省 compress_keep_recent_tokens，
-        至少保留最后一轮）→ 旧段先走 memory_compress 钩子，无结果再走 LLM
-        （提示词由 core/prompts 加载，token 目标按旧段规模与 compress_summary_ratio 计算）
-        → 解析并校验必需的任务状态节（失败重试一次，仍失败按压缩失败处理不替换历史）
-        → 旧段归档落盘 → 新上下文 = [摘要] + 尾段。
+        至少保留最后一轮）→ 旧段摘要（含既有摘要链输入）→ 旧段归档落盘 → 新上下文 = [摘要] + 尾段。
         归档失败不替换历史：原始记录是唯一可追溯来源。
         """
         if not self.messages:
@@ -1714,95 +1916,31 @@ class Memory:
         old_tokens = self._count_tokens(old_segment)
         before_tokens = self._count_tokens(self.messages)
 
-        history_text = self._summary_history_text(old_segment)
-        summary = hooks.call_user_participating(
-            "memory_compress",
-            {"action": "compress", "history": history_text},
-            handler=external_handler,
-            default=None,
+        # 旧段里的既有摘要消息不作为普通历史参与输入（XML 混杂污染压缩器），
+        # 分离后走 prior_summaries 合并通道；归档仍按完整 old_segment（摘要本体已是压缩产物，
+        # 其覆盖的原始消息此前已归档，不重复归档摘要自身以外的内容）
+        prior = [m for m in old_segment if m.get("type") == "summary"]
+        compressible = [m for m in old_segment if m.get("type") != "summary"] or old_segment
+        summary_msg, summary_text, summary_tokens = self._summarize_segment(
+            compressible, llm_fn, external_handler, prior_summaries=prior
         )
-        if isinstance(summary, dict) and summary.get("summary"):
-            summary = summary["summary"]
-        structured = None
-        if isinstance(summary, str) and summary.strip():
-            structured = parse_required_snapshot(summary)
-        if not (isinstance(summary, str) and summary.strip()):
-            if llm_fn is None:
-                return self._compress_fail("无钩子结果且未注入 llm_fn")
-            # 软目标：旧段 token 的固定比例，下限 300，上限取 compress_summary_max_tokens
-            target = min(
-                self.compress_summary_max_tokens,
-                max(300, int(old_tokens * getattr(self, "compress_summary_ratio", 0.06))),
-            )
-            prompt = (
-                prompt_loader.get_compress_prompt(target, config=self.config)
-                + "\n\n## 对话历史\n"
-                + history_text
-            )
-            try:
-                summary = llm_fn(prompt)
-            except SummaryCallError as e:
-                # 接口已报错，结构重试只会再打一轮失败请求
-                return self._compress_fail(f"摘要 LLM 调用失败 ({e})")
-            except Exception as e:
-                return self._compress_fail(f"摘要 LLM 调用异常 ({e})")
-            structured = parse_required_snapshot(summary)
-            if structured is None:
-                # 结构校验失败重试一次；仍失败走 _compress_fail 熔断，不可解析的摘要绝不入库
-                try:
-                    retry_summary = llm_fn(prompt + _COMPRESS_RETRY_HINT)
-                except Exception as e:
-                    return self._compress_fail(f"摘要重试 LLM 调用异常 ({e})")
-                retry_structured = parse_required_snapshot(retry_summary)
-                if retry_structured is not None:
-                    summary, structured = retry_summary, retry_structured
-            if structured is None:
-                return self._compress_fail("摘要无法解析为完整 state_snapshot 结构（已重试一次）")
-
-        # 钩子提供的纯文本摘要保持既有契约（非结构化但可用）；LLM 路径必为结构化
-        summary_text = structured["xml"] if structured is not None else summary.strip()
-        if len(summary_text.strip()) < 50:
-            return self._compress_fail("摘要为空或过短")
-        if structured is not None and self._summary_is_self_referential(summary_text, history_text):
-            self._compress_noop_fingerprint = fingerprint
-            return self._compress_fail("摘要疑似复述压缩器指令，历史保持不变")
-        from core import tokens as tokenmod
-
-        model = getattr(self.config, "model_name", "") or ""
-        try:
-            summary_tokens = tokenmod.count_tokens(summary_text, model)
-        except Exception:
-            summary_tokens = max(1, len(summary_text) // 2)
-        if summary_tokens > self.compress_summary_max_tokens:
-            self._compress_noop_fingerprint = fingerprint
-            return self._compress_fail(
-                f"摘要 {summary_tokens} token 超过上限 {self.compress_summary_max_tokens}"
-            )
-
-        summary_msg = {
-            "role": "system",
-            "content": f"[上下文压缩摘要]\n{summary_text}",
-            "type": "summary",
-            "metadata": {
-                "compressed_at": datetime.now().isoformat(timespec="seconds"),
-                "archived_messages": len(old_segment),
-                "retained_messages": len(tail),
-                "structured": structured is not None,
-            },
-        }
-        if structured is not None:
-            summary_msg["sections"] = structured["sections"]
+        if not summary_text:
+            # 暂时性失败（LLM 异常/结构校验失败/过短）不设 noop 指纹：
+            # 指纹的语义是"这段历史压缩无意义"，而暂时性失败下次重试可能成功，
+            # 设了指纹会让熔断计数永远不涨、失败被静默吞掉
+            return ""
+        summary_msg["metadata"]["retained_messages"] = len(tail)
         after_tokens = self._count_tokens([summary_msg] + tail)
         if after_tokens >= before_tokens:
             self._compress_noop_fingerprint = fingerprint
-            return self._compress_fail(
-                f"压缩后上下文未变小（{before_tokens}->{after_tokens} token）"
-            )
+            self._compress_fail(f"压缩后上下文未变小（{before_tokens}->{after_tokens} token）")
+            return ""
 
         # 先归档再替换：替换后旧段只存在于摘要，归档失败则保留原历史
         archive_path = self._archive_old_segment(old_segment)
         if archive_path is None:
-            return self._compress_fail("旧段归档失败，历史保持不变")
+            self._compress_fail("旧段归档失败，历史保持不变")
+            return ""
         self._compress_fail_streak = 0
         summary_msg["content"] += f"\n\n[完整历史已归档: {archive_path}]"
         self.messages = [summary_msg] + tail
@@ -1810,9 +1948,82 @@ class Memory:
         log.info(
             "上下文压缩完成: 旧段%d条(约%d token) -> 摘要%d token(%s) + 尾段%d条原文，归档=%s",
             len(old_segment), old_tokens, summary_tokens,
-            "结构化" if structured is not None else "纯文本", len(tail), archive_path.name,
+            "结构化" if summary_msg.get("sections") else "纯文本", len(tail), archive_path.name,
         )
         return summary_text
+
+    def compress_incremental(
+        self,
+        cut_index: int,
+        llm_fn: Optional[Callable[[str], str]] = None,
+        external_handler=None,
+    ) -> bool:
+        """增量压缩（追加式摘要链）：压缩 self.messages[:cut_index] 段，新摘要插入原位，
+        既有摘要消息字节冻结不动；压缩输入 = 既有摘要正文 + 新增段（O(摘要+增量) 而非全量历史）。
+
+        与 compress() 的差别：摘要放回原段位置而非队首、不消灭既有摘要、无 noop 指纹
+        （增量段必然变化）。失败保持原历史不动。返回是否成功压缩。"""
+        if cut_index <= 0 or cut_index > len(self.messages):
+            return False
+        # 摘要链语义：切段内的既有摘要消息不参与压缩、原位冻结；
+        # 只有非摘要消息被压缩，新摘要插入被压缩段的首个位置
+        segment_full = list(self.messages[:cut_index])
+        to_compress = [m for m in segment_full if m.get("type") != "summary"]
+        if not to_compress or not self._has_real_history(to_compress):
+            log.debug("增量压缩跳过: 切段没有可摘要的真实对话")
+            return False
+        try:
+            seg_fp = hashlib.sha256(
+                json.dumps(to_compress, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+            ).hexdigest()
+            if seg_fp and seg_fp == getattr(self, "_incremental_noop_fp", ""):
+                log.debug("增量压缩跳过: 切段与上次无收益段相同")
+                return False
+        except (TypeError, ValueError):
+            pass
+        prior = [m for m in self.messages if m.get("type") == "summary"]
+        old_tokens = self._count_tokens(to_compress)
+        summary_msg, summary_text, summary_tokens = self._summarize_segment(
+            to_compress, llm_fn, external_handler, prior_summaries=prior
+        )
+        if not summary_text:
+            return False
+        # 段级守卫：摘要必须显著小于被压缩段本身，否则压缩无收益只徒增改写。
+        # 无收益的段设指纹记忆：内容未变时不再重复调 LLM（段随新消息增长变化后自然失效重试）
+        if summary_tokens >= int(old_tokens * 0.9):
+            try:
+                seg_fp = hashlib.sha256(
+                    json.dumps(to_compress, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8")
+                ).hexdigest()
+                if seg_fp != getattr(self, "_incremental_noop_fp", ""):
+                    log.warn("增量压缩放弃: 摘要%d token 相对切段%d token 无收益", summary_tokens, old_tokens)
+                self._incremental_noop_fp = seg_fp
+            except (TypeError, ValueError):
+                pass
+            return False
+        archive_path = self._archive_old_segment(to_compress)
+        if archive_path is None:
+            self._compress_fail("增量切段归档失败，历史保持不变")
+            return False
+        self._compress_fail_streak = 0
+        summary_msg["content"] += f"\n\n[完整历史已归档: {archive_path}]"
+        # 重建：既有摘要原位保留，被压缩消息替换为单个新摘要（插入首个被压缩消息的位置）
+        rebuilt = []
+        inserted = False
+        for m in segment_full:
+            if m.get("type") == "summary":
+                rebuilt.append(m)
+            elif not inserted:
+                rebuilt.append(summary_msg)
+                inserted = True
+        self.messages = rebuilt + list(self.messages[cut_index:])
+        self._dirty = True
+        log.info(
+            "增量压缩完成: 切段%d条(约%d token) -> 摘要%d token 插入原位（摘要链共%d份），归档=%s",
+            len(to_compress), old_tokens, summary_tokens,
+            sum(1 for m in self.messages if m.get("type") == "summary"), archive_path.name,
+        )
+        return True
 
     def _model_limits(self, model: Optional[str] = None) -> tuple:
         """本次调用模型的 (窗口, 输出上限)：指定模型时按配置查找，找不到回落激活模型"""
@@ -1844,6 +2055,81 @@ class Memory:
         safety = max(0, int(getattr(self, "request_safety_tokens", 2048)))
         return max(0, window - reserve - safety)
 
+    def light_cleanup(self, model: Optional[str] = None, target_free_tokens: int = 0) -> int:
+        """L1 轻微清理：一次性批量剥离最老的未保护非白名单工具结果，是 standard 模式唯一的
+        常规历史改写点。滞后批量设计——只有压缩分级触发时才跑，不做逐回合滑动。
+
+        保护集比回合中维护窄：L1 是压力下的批量收敛，模型只需要最近少量轮次的原文——
+        固定保护最近 2 个工具轮（与当前回合 write/delete_file/每文件最近读取同口径）；
+        图片超龄剥离在 finalize_turn 已覆盖，这里不重复。返回剥离条数。"""
+        if not self.messages:
+            return 0
+        tool_indexes = [i for i, m in enumerate(self.messages) if m.get("role") == "tool"]
+        if not tool_indexes:
+            return 0
+        keep_rounds_backup = self.mid_turn_keep_tool_rounds
+        self.mid_turn_keep_tool_rounds = 2
+        try:
+            protected = self._mid_turn_protected_tool_indexes(tool_indexes)
+        finally:
+            self.mid_turn_keep_tool_rounds = keep_rounds_backup
+        protected_images = self._protected_image_indexes(tool_indexes)
+        # 最后一个工具轮的结果永不清理（模型正在用），与受保护驱逐兜底同口径
+        last_round_start = max(
+            (i for i, m in enumerate(self.messages) if m.get("role") == "assistant" and m.get("tool_calls")),
+            default=-1,
+        )
+        stripped = freed = 0
+        for index in tool_indexes:
+            if target_free_tokens > 0 and freed >= target_free_tokens:
+                break
+            message = self.messages[index]
+            if index > last_round_start:
+                continue
+            if message.get("stripped") or message.get("image_read"):
+                continue
+            if index in protected or index in protected_images:
+                continue
+            if message.get("tool_name") in self.tool_whitelist:
+                continue
+            tokens = toolstore.count_tokens_safe(content_text(message.get("content") or ""), model or "")
+            # 小结果剥离无收益：一次缓存作废换不来几个 token；阈值与受保护驱逐兜底同口径
+            if tokens < 256:
+                continue
+            if self._strip_tool_message(message, prefix="已省略·批量清理"):
+                freed += tokens
+                stripped += 1
+        if stripped:
+            log.info("L1 轻微清理: 批量剥离工具记录%d条 释放约%d token", stripped, freed)
+        return stripped
+
+    def _compression_tiers(self) -> tuple:
+        """分级压缩触发水位（占可用输入预算比例）；非法值回落默认并保证单调递增"""
+        memory_cfg = (getattr(self.config, "data", None) or {}).get("memory") or {}
+        try:
+            light = float(memory_cfg.get("compress_light_ratio", 0.70))
+            partial = float(memory_cfg.get("compress_partial_ratio", 0.85))
+        except (TypeError, ValueError):
+            light, partial = 0.70, 0.85
+        # full 以用户配置的 compress_threshold 为准不被抬高（压低阈值提前压缩是有效配置）；
+        # 反向保证 light ≤ partial ≤ full 单调，倒挂的配置按 full 收敛
+        full = min(max(self.compress_threshold, 0.5), 1.0)
+        light = min(max(light, 0.3), full)
+        partial = min(max(partial, light), full)
+        return light, partial, full
+
+    def _partial_cut_index(self, oldest_fraction: float) -> int:
+        """L2 部分压缩的切段点：最老 oldest_fraction 比例轮次的结束索引（按轮次边界对齐，
+        切断点不能落在 tool_calls→tool 配对中间）"""
+        boundaries = self._round_boundaries()
+        if len(boundaries) < 4:
+            return 0
+        keep_count = max(1, len(boundaries) - int(len(boundaries) * min(max(oldest_fraction, 0.2), 0.8)))
+        cut_boundary = len(boundaries) - keep_count
+        if cut_boundary <= 0:
+            return 0
+        return boundaries[cut_boundary]
+
     def maybe_compress(
         self,
         llm_fn: Optional[Callable[[str], str]] = None,
@@ -1851,7 +2137,8 @@ class Memory:
         fixed_tokens: int = 0,
         model: Optional[str] = None,
     ) -> None:
-        """按完整请求预算触发压缩
+        """分级压缩触发：L1 轻微清理（批量剥离）→ L2 部分压缩（最老一半轮次追加式摘要）
+        → L3 全量压缩（压缩到目标水位）。
 
         payload_tokens 是包含系统提示、记忆补充、工具定义与历史在内的请求总量；
         未提供时退回只统计会话历史。fixed_tokens 是历史之外的固定开销，用于把
@@ -1867,18 +2154,39 @@ class Memory:
         budget = self.request_budget(model)
         if budget <= 0:
             return
-        limit = int(budget * self.compress_threshold)
+        light_ratio, partial_ratio, full_ratio = self._compression_tiers()
         estimate = int(payload_tokens or self.estimate_context_tokens())
-        if estimate < limit:
-            log.debug("未达压缩阈值: 完整请求约%d token / 阈值%d token", estimate, limit)
+        light_line = int(budget * light_ratio)
+        if estimate < light_line:
+            log.debug("未达压缩阈值: 完整请求约%d token / L1线%d token", estimate, light_line)
             return
-        target = int(budget * getattr(self, "compress_target_ratio", 0.45)) - max(0, int(fixed_tokens))
-        keep_recent = max(512, min(int(getattr(self, "compress_keep_recent_tokens", 16384)), target))
-        log.info(
-            "触发自动压缩: 完整请求约%d token >= 阈值%d token（尾段预算%d token）",
-            estimate, limit, keep_recent,
-        )
-        self.compress(llm_fn=llm_fn, keep_recent_tokens=keep_recent)
+        # L1 轻微清理：所有超过清理线的请求先做批量剥离——便宜且往往足够
+        self.light_cleanup(model=model)
+        # L2 部分压缩：越线后最老一半轮次增量压缩为追加摘要
+        if estimate >= int(budget * partial_ratio):
+            memory_cfg = (getattr(self.config, "data", None) or {}).get("memory") or {}
+            try:
+                fraction = float(memory_cfg.get("compress_partial_oldest_fraction", 0.5))
+            except (TypeError, ValueError):
+                fraction = 0.5
+            cut = self._partial_cut_index(fraction)
+            if cut > 0:
+                log.info("触发 L2 部分压缩: 完整请求约%d token，压缩最老%d条消息", estimate, cut)
+                if self.compress_incremental(cut, llm_fn=llm_fn):
+                    # L2 成功后本轮不再连锁 L3：避免一轮两次昂贵 LLM 压缩调用、
+                    # 且 L3 会把 L2 刚产出的摘要立刻消灭；若 L2 不足以降到水位线下，
+                    # 下一轮请求仍会重新评估触发
+                    return
+        # L3 全量压缩：达到全量线时压缩到目标水位（原 compress_threshold 语义）
+        limit = int(budget * full_ratio)
+        if estimate >= limit:
+            target = int(budget * getattr(self, "compress_target_ratio", 0.45)) - max(0, int(fixed_tokens))
+            keep_recent = max(512, min(int(getattr(self, "compress_keep_recent_tokens", 16384)), target))
+            log.info(
+                "触发 L3 全量压缩: 完整请求约%d token >= 阈值%d token（尾段预算%d token）",
+                estimate, limit, keep_recent,
+            )
+            self.compress(llm_fn=llm_fn, keep_recent_tokens=keep_recent)
 
     def memory_prompt_variables(self) -> Dict[str, str]:
         """系统提示词记忆占位符内容（会话初始化时读一次，之后不再刷新）
@@ -2125,20 +2433,37 @@ class Memory:
         return kept
 
     def _assemble_messages(self, extra_system: Optional[str] = None) -> List[dict]:
-        """组装出站消息：system 提示 → 队首补充（技能清单）→ 会话历史 → 队尾计划/步骤块"""
+        """组装出站消息：system 提示 → 队首补充（技能清单）→ 会话历史 → 队尾计划/步骤块
+
+        历史消息映射走出站缓存：未就地改写（_rev 不变）的消息复用上轮映射结果，
+        免每轮全量 json 解析/参数清洗；改写点（剥离/参数压缩/思考打标）递增 _rev 失效。"""
         messages: List[dict] = []
         if extra_system:
             messages.append({"role": "system", "content": extra_system})
         messages.extend(self.build_context_supplements())
         replay = self._resolve_replay()
         reasoning_on = self._reasoning_on()
+        cache_key_suffix = (replay, reasoning_on)
         for item in self.messages:
-            mapped = self._api_session_item(item, replay=replay, reasoning_on=reasoning_on)
+            key = id(item)
+            rev = int(item.get("_rev") or 0)
+            cached = self._api_cache.get(key)
+            if cached is not None and cached[0] is item and cached[1] == rev and cached[2] == cache_key_suffix:
+                mapped = copy.deepcopy(cached[3])
+            else:
+                # 缓存存原件，出站一律深拷贝：llm.py 的 400 reasoning 降级/413 缩图重发
+                # 会就地改写 payload 消息，原件进 payload 首轮即被污染焊进缓存
+                fresh = self._api_session_item(item, replay=replay, reasoning_on=reasoning_on)
+                self._api_cache[key] = (item, rev, cache_key_suffix, fresh)
+                mapped = copy.deepcopy(fresh)
             if mapped:
                 messages.append(mapped)
         tail = self.build_plan_steps_tail()
         if tail:
             messages.append(tail)
+        # 压缩替换历史后旧对象 id 成为死键：缓存规模远超现消息数时清表重建（廉价且稀少）
+        if len(self._api_cache) > max(64, len(self.messages) * 2):
+            self._api_cache.clear()
         return messages
 
     def assemble_payload(self, extra_system: Optional[str] = None) -> List[dict]:
@@ -2160,10 +2485,11 @@ class Memory:
         最后清理没有对应调用的 tool 消息。
         """
         ctx_cfg = (getattr(self.config, "data", None) or {}).get("context") or {}
-        aggressive = bool(ctx_cfg.get("aggressive_optimization", False))
-        # 激进模式每次请求前执行完整回合末维护，包括剥离全部历史思考；
+        mode = ctx_mode_of(self.config)
+        extreme = mode == CTX_MODE_EXTREME
+        # extreme 模式每次请求前执行完整回合末维护，包括剥离全部历史思考；
         # 不受预算水位或回合中维护开关影响，其余模式沿用预算触发规则。
-        if aggressive:
+        if extreme:
             self.finalize_turn()
         messages = self._assemble_messages(extra_system)
         tools_tokens = self._tool_defs_tokens(tools, model)
@@ -2171,8 +2497,11 @@ class Memory:
         # 预算充足时不改写已发送历史，保持前缀稳定以提高缓存命中；
         # 接近压缩阈值才做回合中收敛，收敛后再按完整请求判断是否压缩
         budget = self.request_budget(model)
-        maintain_line = int(budget * self.compress_threshold * 0.75) if budget > 0 else 0
-        if not aggressive and (maintain_line <= 0 or payload_tokens >= maintain_line):
+        # 回合中维护是回溯性字节变更（波前之后缓存全废），触发线贴近 L1 清理线：
+        # 稀疏的批量事件优于每轮滴水式作废；standard 模式该函数内部直接返回（历史冻结）
+        light_ratio, _, _ = self._compression_tiers()
+        maintain_line = int(budget * light_ratio) if budget > 0 else 0
+        if not extreme and (maintain_line <= 0 or payload_tokens >= maintain_line):
             self.mid_turn_maintenance()
             messages = self._assemble_messages(extra_system)
             payload_tokens = self._payload_tokens(messages, model) + tools_tokens
@@ -2233,6 +2562,14 @@ class Memory:
         if not self.revision and not session_store.session_has_user_turns({"messages": self.messages}):
             session_store.delete_session_data(self.sessions_dir, self.session_id)
             return None
+        # 渲染层展开子代理节点时会把惰性读盘的 trace 写回消息做缓存——属运行时缓存
+        # 而非会话数据，落盘前剔除，否则展开过一次就失去"trace 不内嵌"的全部收益
+        persistable = []
+        for m in self.messages:
+            if m.get("type") == "subagent" and m.get("trace") and m.get("record_path"):
+                persistable.append({k: v for k, v in m.items() if k != "trace"})
+            else:
+                persistable.append(m)
         data = {
             "version": session_store.SESSION_VERSION,
             "id": self.session_id,
@@ -2241,7 +2578,7 @@ class Memory:
             "created_at": self.session_created_at,
             "updated_at": datetime.now().isoformat(timespec="seconds"),
             "message_count": len(self.messages),
-            "messages": self.messages,
+            "messages": persistable,
             "plan": self.plan,
             "steps": self.steps,
             "revision": self.revision,
@@ -2271,6 +2608,7 @@ class Memory:
         steps = data.get("steps")
         self.steps = list(steps) if isinstance(steps, list) else []
         toolstore.ledger_reset()  # 台账不跨会话：resume 后首次 edit 需重新 read（安全优先）
+        self._api_cache.clear()  # 旧会话消息对象不可再被缓存强引用（内存释放+防跨会话污染）
         try:
             from core import snapshot as snapshot_mod  # 惰性导入避免循环依赖
 
@@ -2298,6 +2636,7 @@ class Memory:
         self.steps = []
         self._dirty = False
         toolstore.ledger_reset()
+        self._api_cache.clear()
         if callable(self._context_reset):
             self._context_reset()
         self._reset_system_prompt_cache()
@@ -2318,6 +2657,7 @@ class Memory:
         """清空当前会话内容并清理会话级衍生存储，保留 ID 与创建时间。"""
         result = session_store.clear_session_artifacts(self.config, self.project_id, self.session_id)
         toolstore.ledger_reset()
+        self._api_cache.clear()
         self.messages.clear()
         self.plan = {"title": "", "complexity": "low", "content": "", "status": "empty"}
         self.steps = []

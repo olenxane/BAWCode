@@ -165,6 +165,8 @@ def subagent_cfg(config) -> dict:
         "context_fold_ratio": float(data.get("context_fold_ratio") or 0.85),
         "context_fold_keep_rounds": max(0, _int(data.get("context_fold_keep_rounds"), 4)),
         "context_fold_digest_chars": max(0, _int(data.get("context_fold_digest_chars"), 240)),
+        # query_subagent 输出总量预算：查询结果是主模型的有意回灌通道，无上限会撑爆主上下文
+        "query_output_char_cap": max(1000, _int(data.get("query_output_char_cap"), 8000)),
     }
 
 
@@ -687,7 +689,8 @@ def _background_task_worker(task: dict, record: dict, cfg: dict, directory: Path
     record["artifacts"] = extract_artifacts(messages)
     record["record_path"] = str(record_path or "")
     record_path = _save_record(directory, record) or record_path
-    # 会话树节点（UI）
+    # 会话树节点（UI）：只存记录指针不内嵌完整轨迹——轨迹已在记录文件里，
+    # 内嵌会让会话文件重复存储且每轮指纹/序列化都要遍历全部轨迹；展开时渲染层按 record_path 惰性读盘
     session = task.get("session")
     if session is not None:
         try:
@@ -699,7 +702,7 @@ def _background_task_worker(task: dict, record: dict, cfg: dict, directory: Path
                 subagent_id=task_id,
                 subagent_role=record.get("role"),
                 status=status,
-                trace=messages,
+                record_path=str(record_path or ""),
             )
         except Exception as exc:
             log.warn("子代理 #%s 会话节点写入失败: %r", task_id, exc)
@@ -1437,7 +1440,15 @@ def _tool_query_subagent(id: str, rounds: int = 0) -> str:
         lines.extend(_render_round_block(block) or ["  （空轮）"])
     lines.append("---")
     lines.append(f"完整记录: {_record_path(_records_dir(config, session), key)}（可用 read 工具分批读取）")
-    return "\n".join(lines)
+    out = "\n".join(lines)
+    # 总量预算：查询结果直接进主模型上下文，块数/单块截断不足以约束总量
+    cap = cfg["query_output_char_cap"]
+    if len(out) > cap:
+        out = (
+            out[:cap]
+            + f"\n…[输出超 {cap} 字符预算已截断；更早轮次或完整正文请 read 上述记录文件按需窄读]"
+        )
+    return out
 
 
 def _tool_wait_subagent(id: str, timeout: Optional[float] = None) -> str:
