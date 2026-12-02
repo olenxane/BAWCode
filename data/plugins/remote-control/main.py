@@ -324,7 +324,10 @@ def _plan_render(tool_name: str, content: str) -> Optional[dict]:
 class _Server(ThreadingHTTPServer):
     """监听全部网卡的服务端：SO_REUSEADDR 便于重启，daemon 线程便于 SSE 长连接下卸载"""
 
-    allow_reuse_address = True  # 需在 server_bind 前生效，故写在类属性上
+    # Windows 的 SO_REUSEADDR 语义等同 Linux SO_REUSEPORT：同端口双绑不报错、
+    # 请求随机路由到任一实例，鉴权 key 各归各导致"有效 key 被判过期"的幽灵 403。
+    # Windows 关闭复用使端口冲突显式失败走端口递增；Linux 保留复用便于重启
+    allow_reuse_address = sys.platform != "win32"  # 需在 server_bind 前生效，故写在类属性上
     daemon_threads = True
 
     def __init__(self, addr, handler, log):  # 类在模块级，logger 由 setup 显式注入
@@ -2380,14 +2383,26 @@ def setup(ctx: PluginContext):
         return Handler
 
     def _start_server() -> str:
+        nonlocal port
         if st.httpd is not None:
             return "远程控制服务已在运行"
-        try:
-            st.httpd = _Server((bind, port), _make_handler(), ctx.log)
-        except OSError as e:
+        httpd = None
+        last_err: Optional[Exception] = None
+        for candidate in range(port, port + 10):
+            try:
+                httpd = _Server((bind, candidate), _make_handler(), ctx.log)
+                if candidate != port:
+                    ctx.log.info("端口 %s 被占用，远程控制改用 %s", port, candidate)
+                    port = candidate
+                break
+            except OSError as e:
+                last_err = e
+                continue
+        if httpd is None:
             st.httpd = None
-            ctx.log.warn("HTTP 服务启动失败: %s", e)
-            return f"远程控制服务启动失败: {e}（端口被占用？）"
+            ctx.log.warn("HTTP 服务启动失败: %s", last_err)
+            return f"远程控制服务启动失败: {last_err}（端口 %s-%s 均被占用）" % (port, port + 9)
+        st.httpd = httpd
         st.shutdown_flag.clear()
         st.thread = threading.Thread(
             target=st.httpd.serve_forever, kwargs={"poll_interval": 0.5},

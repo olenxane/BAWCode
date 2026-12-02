@@ -188,19 +188,30 @@ def _read_system_prompt(config):
     return name or "默认"
 
 
-_CTX_MODE_LABELS = ("0 standard", "1 aggressive", "2 extreme")
+_CTX_MODE_LABELS = ("基础", "激进", "极端")
+# 中文标签 → 模式整数；同时兼容旧英文标签与纯数字输入
+_CTX_MODE_ALIASES = {
+    "基础": 0, "激进": 1, "极端": 2,
+    "0": 0, "1": 1, "2": 2,
+    "standard": 0, "aggressive": 1, "extreme": 2,
+    "0 standard": 0, "1 aggressive": 1, "2 extreme": 2,
+}
 
 
 def _read_ctx_mode(config):
-    """上下文优化模式读取：配置存 0/1/2（兼容旧布尔），面板显示带标签选项"""
+    """上下文优化模式读取：配置存 0/1/2（兼容旧布尔/旧英文标签），面板显示中文标签"""
     raw = ((config.data or {}).get("context") or {}).get("aggressive_optimization", 0)
     if isinstance(raw, bool):
         num = 2 if raw else 0
     else:
-        try:
-            num = int(str(raw).strip()[:1] or "0")
-        except (TypeError, ValueError):
-            num = 0
+        num = _CTX_MODE_ALIASES.get(str(raw).strip().lower())
+        if num is None:
+            num = _CTX_MODE_ALIASES.get(str(raw).strip())
+        if num is None:
+            try:
+                num = int(str(raw).strip()[:1] or "0")
+            except (TypeError, ValueError):
+                num = 0
     return _CTX_MODE_LABELS[min(max(num, 0), 2)]
 
 
@@ -269,15 +280,19 @@ def _write_system_prompt(config, raw) -> bool:
 
 
 def _write_ctx_mode(config, raw) -> bool:
-    """上下文优化模式写入：面板传带标签选项（"1 aggressive"），落库存整数 0/1/2；
-    兼容旧布尔/整数直写（存量调用方与测试的写入语义）"""
+    """上下文优化模式写入：面板传中文标签（基础/激进/极端），落库存整数 0/1/2；
+    兼容旧英文标签、布尔与整数直写"""
     if isinstance(raw, bool):
         num = 2 if raw else 0
     else:
-        try:
-            num = int(str(raw).strip()[:1] or "")
-        except (TypeError, ValueError):
-            return False
+        num = _CTX_MODE_ALIASES.get(str(raw).strip())
+        if num is None:
+            num = _CTX_MODE_ALIASES.get(str(raw).strip().lower())
+        if num is None:
+            try:
+                num = int(str(raw).strip()[:1] or "")
+            except (TypeError, ValueError):
+                return False
     if num not in (0, 1, 2):
         return False
     config.data.setdefault("context", {})["aggressive_optimization"] = num

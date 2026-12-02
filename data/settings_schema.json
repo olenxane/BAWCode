@@ -197,13 +197,13 @@
       "path": "context.aggressive_optimization",
       "type": "list",
       "label": "上下文优化模式",
-      "hint": "←→ 切换 · 0 standard=历史冻结缓存友好；1 aggressive=回合末滑动窗口剥离；2 extreme=每次请求前完整整理",
+      "hint": "←→ 切换 · 基础=历史冻结缓存友好；激进=回合末滑动窗口剥离；极端=每次请求前完整整理",
       "options": [
-        "0 standard",
-        "1 aggressive",
-        "2 extreme"
+        "基础",
+        "激进",
+        "极端"
       ],
-      "default": "0 standard"
+      "default": "基础"
     },
     {
       "key": "mid_turn_keep_thinking_rounds",
