@@ -1365,12 +1365,19 @@ class LLM:
                 outcome = "nonzero_exit"
             elif exit_status in ("超时", "已中断"):
                 outcome = "timeout" if exit_status == "超时" else "cancelled"
-        # 多模态约定：工具返回 dict 可带 "images"（本地图片路径列表），摘出随消息携带，
+        # 多模态约定：工具返回 dict 可带 "images"/"audios"（本地文件路径列表），摘出随消息携带，
         # 由 add_tool_result 落为 API 数组形态 content；正文取 content 键，无则序列化其余键
         images = None
-        if isinstance(output, dict) and isinstance(output.get("images"), list) and output["images"]:
-            images = [str(p) for p in output["images"] if p]
-            output = {k: v for k, v in output.items() if k != "images"}
+        audios = None
+        if isinstance(output, dict) and (
+            (isinstance(output.get("images"), list) and output["images"])
+            or (isinstance(output.get("audios"), list) and output["audios"])
+        ):
+            if isinstance(output.get("images"), list) and output["images"]:
+                images = [str(p) for p in output["images"] if p]
+            if isinstance(output.get("audios"), list) and output["audios"]:
+                audios = [str(p) for p in output["audios"] if p]
+            output = {k: v for k, v in output.items() if k not in ("images", "audios")}
             text = output["content"] if isinstance(output.get("content"), str) else json.dumps(output, ensure_ascii=False)
         else:
             text = output if isinstance(output, str) else json.dumps(output, ensure_ascii=False)
@@ -1420,6 +1427,8 @@ class LLM:
             result["applied_aliases"] = applied_aliases
         if images:
             result["images"] = images
+        if audios:
+            result["audios"] = audios
         return result
 
     def refine_prompt(self, prompt: str) -> str:

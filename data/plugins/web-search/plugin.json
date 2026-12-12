@@ -2,8 +2,8 @@
   "sdk_version": 1,
   "id": "web-search",
   "name": "网络搜索",
-  "version": "0.2.0",
-  "description": "必应网络/图片搜索工具：web_search 关键词搜索返回结构化网页结果；image_search 必应图片搜索返回原图/来源页，可选原图落盘供 read 多模态查看；无状态单次请求，配置实时生效",
+  "version": "0.3.0",
+  "description": "必应网络/图片搜索工具：web_search 关键词搜索返回结构化网页结果；image_search 必应图片搜索返回原图/来源页，可选原图落盘供 read 多模态查看；持久化 session 跨调用复用 cookies，规避反爬降权",
   "author": "BAWCode",
   "entry": "main.py",
   "config": [

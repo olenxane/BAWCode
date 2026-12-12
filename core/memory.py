@@ -83,6 +83,20 @@ _IMAGE_DECODE_LIMIT = 32 * 1024 * 1024  # 允许尝试缩放的原图字节上�
 _IMAGE_MAX_COUNT = 4                # 单条工具结果最多携带图片数
 _IMAGE_MAX_EDGE = 1568              # 读图缩放长边像素（context.image_max_edge 覆盖；0=不缩放）
 
+AUDIO_SUFFIXES = {".mp3", ".wav", ".ogg", ".flac", ".m4a", ".aac", ".opus", ".webm"}
+_AUDIO_FORMAT = {
+    ".mp3": "mp3",
+    ".wav": "wav",
+    ".ogg": "ogg",
+    ".flac": "flac",
+    ".m4a": "m4a",
+    ".aac": "aac",
+    ".opus": "opus",
+    ".webm": "webm",
+}
+_AUDIO_MAX_MB_DEFAULT = 12
+_AUDIO_MAX_COUNT = 2                # 单条工具结果最多携带音频数
+
 
 def content_text(content) -> str:
     """消息 content 的纯文本部分：str 原样返回，数组形态拼接 text 片段"""
@@ -102,6 +116,26 @@ def count_image_parts(content) -> int:
     if isinstance(content, list):
         return sum(1 for p in content if isinstance(p, dict) and p.get("type") == "image_url")
     return 0
+
+
+def count_audio_parts(content) -> int:
+    """content 中音频块数量（str 恒为 0）"""
+    if isinstance(content, list):
+        return sum(1 for p in content if isinstance(p, dict) and p.get("type") == "input_audio")
+    return 0
+
+
+def count_media_parts(content) -> int:
+    """content 中图片与音频块总数"""
+    return count_image_parts(content) + count_audio_parts(content)
+
+
+def media_tokens(content) -> int:
+    """多模态块的常数计价（图片/音频均无法按尺寸或时长精确估算）"""
+    return (
+        tokenmod.IMAGE_TOKEN_ESTIMATE * count_image_parts(content)
+        + tokenmod.AUDIO_TOKEN_ESTIMATE * count_audio_parts(content)
+    )
 
 
 def _shrink_image(raw: bytes, suffix: str, max_edge: int) -> bytes:
@@ -161,6 +195,36 @@ def build_image_parts(paths, max_edge: Optional[int] = None) -> tuple:
             notes.append(f"{path.name}: 读取失败（{exc.__class__.__name__}）")
             continue
         parts.append({"type": "image_url", "image_url": {"url": f"data:{_IMAGE_MIME[suffix]};base64,{data}"}})
+    return parts, notes
+
+
+def build_audio_parts(paths, max_bytes: Optional[int] = None) -> tuple:
+    """本地音频路径列表 → API 音频块（OpenAI input_audio base64）；越界/缺失/超限项降级为文字说明。
+    返回 (parts, notes)：parts 追加在 text 块之后，notes 由调用方并入正文说明"""
+    import base64
+
+    limit = max_bytes if max_bytes is not None else _AUDIO_MAX_MB_DEFAULT * 1024 * 1024
+    parts, notes = [], []
+    path_list = [str(p) for p in (paths or []) if p]
+    if len(path_list) > _AUDIO_MAX_COUNT:
+        notes.append(f"仅加载前 {_AUDIO_MAX_COUNT} 个音频（共 {len(path_list)} 个）")
+        path_list = path_list[:_AUDIO_MAX_COUNT]
+    for raw in path_list:
+        path = Path(raw)
+        suffix = path.suffix.lower()
+        if suffix not in _AUDIO_FORMAT:
+            notes.append(f"{path.name}: 不支持的音频格式（{suffix or '无后缀'}）")
+            continue
+        try:
+            size = path.stat().st_size
+            if size > limit:
+                notes.append(f"{path.name}: 超过单音频 {max(1, limit // (1024 * 1024))}MB 上限")
+                continue
+            data = base64.b64encode(path.read_bytes()).decode("ascii")
+        except OSError as exc:
+            notes.append(f"{path.name}: 读取失败（{exc.__class__.__name__}）")
+            continue
+        parts.append({"type": "input_audio", "input_audio": {"data": data, "format": _AUDIO_FORMAT[suffix]}})
     return parts, notes
 
 # 压缩摘要的 state_snapshot 结构节（与 core/prompts/compress.md 模板一一对应；程序按节解析校验）
@@ -356,6 +420,10 @@ class Memory:
         self.compress_target_ratio = min(max(float(memory_cfg.get("compress_target_ratio", 0.45)), 0.1), 0.95)
         self._compress_fail_streak = 0
         self._compress_noop_fingerprint = ""
+        # usage 校准：API 真实 prompt_tokens / 本地估算 的滑动窗口比值（上限8条），
+        # 压缩/维护/驱逐的水位判断统一乘该校正系数；模型切换即清空（分词器随模型变）
+        self._calib_ratios: List[float] = []
+        self._calib_model = ""
         # 上下文管理（core/toolstore.py）：白名单/预算/行内限额/回合末剥离保护
         ctx_cfg = config.data.get("context", {})
         self.tool_whitelist = set(ctx_cfg.get("tool_whitelist") or [])
@@ -363,6 +431,7 @@ class Memory:
         self.inline_limit_tokens = int(ctx_cfg.get("inline_limit_tokens", 4096))
         self.large_tools = set(ctx_cfg.get("large_tools") or ["read", "write", "edit_file"])
         self.inline_limit_tokens_large = int(ctx_cfg.get("inline_limit_tokens_large", 4096))
+        self.inline_limit_tokens_read = int(ctx_cfg.get("inline_limit_tokens_read") or 0)
         self.strip_keep_recent = int(ctx_cfg.get("strip_keep_recent", 6))
         self.aggressive_optimization = ctx_mode_of(config) == CTX_MODE_EXTREME
         self.aggressive_keep_tool_rounds = int(ctx_cfg.get("aggressive_keep_tool_rounds", 12))
@@ -386,6 +455,7 @@ class Memory:
         self.session_title = ""
         self.revision = 0
         self.cleared_at = ""
+        self.activated_tools: List[str] = []
         self._context_reset = None
         self._llm_fn: Optional[Callable[[str], str]] = None
         self._dirty = False  # 有未落盘变更（自动保存节流门控，save_session 成功后复位）
@@ -552,6 +622,12 @@ class Memory:
             self.session_title = self._clip_title(" ".join(title_text.split()))
         message = {"role": role, "content": content}
         message.update(extra)
+        # 回合打标：写入时若处于活跃回合则焊入不可变 turn_id——压缩后位置序号漂移，
+        # 失败回合截断与树回退的快照联动都按 turn_id 锚定而非位置
+        if "turn_id" not in extra:
+            active = getattr(self, "active_turn_id", "") or ""
+            if active:
+                message["turn_id"] = active
         # 用户消息补充（RAG 召回/情绪提示等）写入时焊死为 user_supplement 字段：
         # 字节从此冻结，会话历史保持前缀缓存友好；出站时由 _api_session_item 拼进
         # content 的 <system> 块，存档与 UI 只见原始 content。插话/通知与隔离会话不焊。
@@ -923,7 +999,10 @@ class Memory:
     # ----- 工具调用记录管理（白名单保留 / 回合末剥离 / 结果外置磁盘） -----
 
     def _inline_cap(self, tool_name: str) -> int:
-        """单条工具结果的行内 token 上限：读写类工具放宽"""
+        """单条工具结果的行内 token 上限：读写类工具放宽，read 单独更宽"""
+        read_cap = getattr(self, "inline_limit_tokens_read", 0)
+        if tool_name == "read" and read_cap > 0:
+            return read_cap
         if tool_name in self.large_tools:
             return self.inline_limit_tokens_large
         return self.inline_limit_tokens
@@ -942,9 +1021,9 @@ class Memory:
             summary = summary[:77] + "..."
         return f"{name}({summary})" if summary and summary != "{}" else name
 
-    def add_tool_result(self, call: dict, content, images=None) -> dict:
+    def add_tool_result(self, call: dict, content, images=None, audios=None) -> dict:
         """记录一次工具调用结果：description 随消息留档，行内超限部分立即外置磁盘并附回读指针；
-        images 为本地图片路径列表（多模态），与正文一并落为 API 数组形态 content（外置只落文本）"""
+        images/audios 为本地多模态文件路径列表，与正文一并落为 API 数组形态 content（外置只落文本）"""
         tool_name = str(call.get("name") or "")
         call_id = str(call.get("id") or call.get("tool_call_id") or "")
         description = str(call.get("description") or "").strip() or self._fallback_description(call)
@@ -981,6 +1060,11 @@ class Memory:
         image_parts, image_notes = build_image_parts(images, self.image_max_edge)
         if image_notes:
             content = (content.rstrip() + "\n" if content.strip() else "") + "[图片说明] " + "；".join(image_notes)
+        ctx_cfg = (getattr(self.config, "data", {}) or {}).get("context", {}) if self.config else {}
+        audio_max_mb = max(1, int(ctx_cfg.get("audio_max_mb", _AUDIO_MAX_MB_DEFAULT) or _AUDIO_MAX_MB_DEFAULT))
+        audio_parts, audio_notes = build_audio_parts(audios, audio_max_mb * 1024 * 1024)
+        if audio_notes:
+            content = (content.rstrip() + "\n" if content.strip() else "") + "[音频说明] " + "；".join(audio_notes)
         total_lines = len(content.splitlines())
         cap = self._inline_cap(tool_name)
         persist_path = None
@@ -989,12 +1073,18 @@ class Memory:
                 self.config, self.project_id, self.session_id,
                 call_id, tool_name, args, description, content,
             )
-            # 外置失败也必须截断，否则单条结果可能撑爆上下文窗口
-            preview = toolstore.slice_to_tokens(content, cap, getattr(self.config, "model_name", ""))
+            # 外置失败也必须截断，否则单条结果可能撑爆上下文窗口；
+            # 头尾双段保留——命令输出的报错与结论几乎恒在末尾，纯头部截断等于丢关键信息
+            model_name = getattr(self.config, "model_name", "")
+            if tool_name == "read" and not image_parts and not audio_parts:
+                preview = toolstore.slice_read_head(content, cap, model_name, str(args.get("file_path") or ""))
+            else:
+                preview = toolstore.slice_head_tail(content, cap, model_name)
             content = f"{preview}\n\n[{toolstore.pointer_line(persist_path, total_lines)}]"
-        # 数组形态：text 块在前，图片块随后
+        # 数组形态：text 块在前，多模态块随后
+        media_parts = image_parts + audio_parts
         message_content: Union[str, list] = (
-            [{"type": "text", "text": content}] + image_parts if image_parts else content
+            [{"type": "text", "text": content}] + media_parts if media_parts else content
         )
         extra = {
             "type": "tool",
@@ -1014,8 +1104,10 @@ class Memory:
                 extra["read_offset"] = (args or {}).get("offset") or 0
                 extra["read_limit"] = (args or {}).get("limit") or 0
                 extra["read_fingerprint"] = read_fingerprint
-                if image_parts:
-                    extra["image_read"] = True  # 图片读取不进台账，剥离时不附编辑新鲜度提示
+                if image_parts or audio_parts:
+                    extra["image_read"] = True  # 图片/音频读取不进台账，剥离时不附编辑新鲜度提示，按张数规则保护
+                if audio_parts:
+                    extra["audio_read"] = True
         message = self.add_message("tool", message_content, **extra)
         if persist_path is not None:
             message["persisted"] = True
@@ -1036,6 +1128,7 @@ class Memory:
         self.keep_recent_images = max(0, int(ctx_cfg.get("keep_recent_images", 3)))
         self.image_max_edge = max(0, int(ctx_cfg.get("image_max_edge", _IMAGE_MAX_EDGE)))
         tokenmod.IMAGE_TOKEN_ESTIMATE = max(0, int(ctx_cfg.get("image_token_estimate", tokenmod.IMAGE_TOKEN_ESTIMATE)))
+        tokenmod.AUDIO_TOKEN_ESTIMATE = max(0, int(ctx_cfg.get("audio_token_estimate", tokenmod.AUDIO_TOKEN_ESTIMATE)))
 
     def _sync_strip_cfg(self, ctx_cfg: Optional[dict] = None) -> None:
         """剥离联动配置：调用参数压缩阈值、受保护项兜底驱逐开关"""
@@ -1096,7 +1189,7 @@ class Memory:
             if message.get("image_read"):
                 # 图片只受张数规则保护（不吃尾部条数/白名单），超龄原图转摘要+路径
                 if index not in protected_images and self._strip_tool_message(
-                    message, prefix="已省略·较早图片", force=True
+                    message, prefix="已省略·较早音频" if message.get("audio_read") else "已省略·较早图片", force=True
                 ):
                     stripped += 1
                 continue
@@ -1110,10 +1203,11 @@ class Memory:
             if self._strip_tool_message(message, prefix="已省略·超限收敛", force=True):
                 stripped += 1
         evicted = self._evict_whitelist_overflow(model, protected_indexes=protected)
-        if stripped or evicted:
+        args_compacted = self._compact_stale_call_args(protected)
+        if stripped or evicted or args_compacted:
             log.info(
-                "回合中维护: 剥离图片记录%d条 白名单外置%d条（保护最近%d轮；每文件最近%d次读取）",
-                stripped, evicted, self.mid_turn_keep_tool_rounds,
+                "回合中维护: 剥离图片记录%d条 白名单外置%d条 参数压缩%d条（保护最近%d轮；每文件最近%d次读取）",
+                stripped, evicted, args_compacted, self.mid_turn_keep_tool_rounds,
                 self.mid_turn_keep_reads_per_file,
             )
 
@@ -1227,7 +1321,7 @@ class Memory:
             if message.get("image_read"):
                 # 图片只受张数规则保护（不吃尾部条数/白名单），全模式一致：原图驻留成本过高
                 if index not in protected_images and self._strip_tool_message(
-                    message, prefix="已省略·较早图片", force=True
+                    message, prefix="已省略·较早音频" if message.get("audio_read") else "已省略·较早图片", force=True
                 ):
                     stripped += 1
                 continue
@@ -1251,6 +1345,13 @@ class Memory:
             model,
             protected_indexes=protected | aggressive_protected,
         )
+        args_compacted = self._compact_stale_call_args(set(recent_tool_indexes))
+        # 一旦本回合末已发生回溯改写（外置或参数压缩），顺手折叠较旧的重复 execute_command 大输出
+        # 与过早的用户消息 RAG 补充，避免额外破一次缓存
+        exec_folded = 0
+        if evicted or args_compacted or mode != CTX_MODE_STANDARD:
+            exec_folded = self._fold_stale_exec_outputs(set(recent_tool_indexes) | protected | aggressive_protected, model)
+        supp_stripped = self._strip_old_user_supplements(keep_recent_users=2)
         think_stripped = 0
         for message in self.messages:
             if (
@@ -1261,6 +1362,8 @@ class Memory:
                 message["thinking_stripped"] = True
                 message["_rev"] = int(message.get("_rev") or 0) + 1
                 think_stripped += 1
+        if args_compacted or exec_folded or supp_stripped:
+            log.info("回合末维护: 调用参数压缩%d条 旧命令折叠%d条 早期补充剥离%d条", args_compacted, exec_folded, supp_stripped)
         if stripped or evicted or think_stripped:
             log.info(
                 "回合末维护: 剥离工具记录%d条 白名单外置%d条 思维链剥离%d条（模式%d 保护最近%d条；激进保护%d轮）",
@@ -1351,8 +1454,8 @@ class Memory:
         """把单条 tool 消息改写为简明记录（description+结果摘要+call_id+落盘路径）；返回是否改写"""
         content = message.get("content") or ""
         text = content_text(content)
-        # 带图片的记录不受短文本守卫保护
-        if not force and len(text) < _CONCISE_CONTENT_CHARS and not count_image_parts(content):
+        # 带图片/音频的记录不受短文本守卫保护
+        if not force and len(text) < _CONCISE_CONTENT_CHARS and not count_media_parts(content):
             return False
         call = self._find_tool_call(str(message.get("tool_call_id") or ""))
         call_args = call.get("arguments") if call else None
@@ -1427,11 +1530,22 @@ class Memory:
                 if len(anchors) >= 14:
                     anchors.append("…")
                     break
+            # 同一文件此前已有多条被剥离的 read 时，不再重复输出全套结构锚点
+            norm_fp = os.path.normcase(os.path.normpath(str(message["file_path"])))
+            has_newer_read = False
+            found_self = False
+            for m in self.messages:
+                if m is message:
+                    found_self = True
+                    continue
+                if found_self and m.get("role") == "tool" and m.get("tool_name") == "read" and m.get("file_path"):
+                    if os.path.normcase(os.path.normpath(str(m["file_path"]))) == norm_fp:
+                        has_newer_read = True
+                        break
             parts.append(f"[{file_total}行]")
-            if anchors:
+            if anchors and not has_newer_read:
                 parts.append("结构: " + " ".join(anchors))
             parts.append(f"[{toolstore.ledger_fresh_hint(Path(message['file_path']))}]")
-            parts.append("[取用: 编辑前按需 read(offset=起始行,limit=80) 窄读该段即可，勿全量重读]")
         if message.get("tool_call_id"):
             parts.append(f"call_id={message['tool_call_id']}")
         if message.get("persist_path"):
@@ -1484,6 +1598,97 @@ class Memory:
                 break
         return True
 
+    def _compact_stale_call_args(self, skip_indexes: set) -> int:
+        """回合末独立压缩过期调用的大参数，不依赖结果是否被剥离。
+
+        write/edit_file 的结果只是短回执，_strip_tool_message 的短文本守卫不会放行，
+        参数里的整份正文就永久驻留；这里先把原文外置再替换占位。skip_indexes 内的最近工具结果不动。
+        改写是回溯性字节变更：可释放量低于 evict_min_release_tokens 时整体跳过，攒够再一次性处理。"""
+        min_chars = int(getattr(self, "strip_call_args_min_chars", 512))
+        if min_chars <= 0:
+            return 0
+        calls = {}
+        for owner in self.messages:
+            if owner.get("role") != "assistant":
+                continue
+            for call in owner.get("tool_calls") or []:
+                if isinstance(call, dict) and call.get("id"):
+                    calls[call["id"]] = call
+        model = getattr(self.config, "model_name", "")
+        candidates = []
+        releasable = 0
+        for index, message in enumerate(self.messages):
+            if message.get("role") != "tool" or index in skip_indexes:
+                continue
+            call = calls.get(str(message.get("tool_call_id") or ""))
+            args = call.get("arguments") if call else None
+            if not isinstance(args, dict) or call.get("args_compacted"):
+                continue
+            big = [v for v in args.values() if isinstance(v, str) and len(v) >= min_chars]
+            if not big:
+                continue
+            releasable += sum(toolstore.count_tokens_safe(v, model) for v in big)
+            candidates.append((message, call, args))
+        min_release = int(self._context_cfg().get("evict_min_release_tokens", 2048))
+        if not candidates or self._calibrated(releasable) < min_release:
+            return 0
+        compacted = 0
+        for message, call, args in candidates:
+            if not message.get("persisted"):
+                text = content_text(message.get("content") or "")
+                path = toolstore.persist(
+                    self.config, self.project_id, self.session_id,
+                    str(message.get("tool_call_id") or ""),
+                    str(message.get("tool_name") or ""),
+                    args,
+                    str(message.get("description") or ""), text,
+                )
+                if path is None:
+                    continue
+                message["persisted"] = True
+                message["persist_path"] = str(path)
+                message["total_lines"] = len(text.splitlines())
+            if self._compact_call_arguments(call, message):
+                compacted += 1
+        return compacted
+
+    def _fold_stale_exec_outputs(self, skip_indexes: set, model: str = "") -> int:
+        """折叠较旧的 execute_command 大输出（>1000 token），保留最后一次运行输出。"""
+        exec_indexes = [
+            i for i, m in enumerate(self.messages)
+            if m.get("role") == "tool"
+            and m.get("tool_name") == "execute_command"
+            and not m.get("stripped")
+        ]
+        if len(exec_indexes) <= 1:
+            return 0
+        folded = 0
+        for idx in exec_indexes[:-1]:
+            if idx in skip_indexes:
+                continue
+            msg = self.messages[idx]
+            tokens = toolstore.count_tokens_safe(content_text(msg.get("content") or ""), model)
+            if tokens < 1000:
+                continue
+            if self._strip_tool_message(msg, prefix="已省略·较早命令"):
+                folded += 1
+        return folded
+
+    def _strip_old_user_supplements(self, keep_recent_users: int = 2) -> int:
+        """剥离较早用户消息里的 RAG/插件补充块，防止过时召回永久占坑。"""
+        user_indexes = [
+            i for i, m in enumerate(self.messages)
+            if m.get("role") == "user" and m.get("user_supplement")
+        ]
+        if len(user_indexes) <= keep_recent_users:
+            return 0
+        stripped = 0
+        for idx in user_indexes[:-keep_recent_users]:
+            self.messages[idx]["user_supplement"] = ""
+            self.messages[idx]["_rev"] = int(self.messages[idx].get("_rev") or 0) + 1
+            stripped += 1
+        return stripped
+
     def _evict_protected_overflow(self, model: Optional[str], need_tokens: int) -> int:
         """完整请求逼近压缩阈值时，从受保护的未剥离工具结果里驱逐，至少释放 need_tokens。
 
@@ -1500,10 +1705,10 @@ class Memory:
             if message.get("role") != "tool" or message.get("stripped") or index > last_round_start:
                 continue
             content = message.get("content") or ""
-            images = count_image_parts(content)
-            tokens = toolstore.count_tokens_safe(content_text(content), model) + tokenmod.IMAGE_TOKEN_ESTIMATE * images
+            media = count_media_parts(content)
+            tokens = toolstore.count_tokens_safe(content_text(content), model) + media_tokens(content)
             if tokens >= 256:
-                candidates.append((0 if images else 1, -tokens, index, tokens))
+                candidates.append((0 if media else 1, -tokens, index, tokens))
         evicted = freed = 0
         for _kind, _neg, index, tokens in sorted(candidates):
             if freed >= need_tokens:
@@ -1538,39 +1743,43 @@ class Memory:
                 and not message.get("stripped")
                 and index not in protected_indexes
             ):
-                # 图片块按常数计入预算防图片记录挤占上下文
+                # 图片/音频块按常数计入预算防多模态记录挤占上下文
                 tokens = toolstore.count_tokens_safe(content_text(message.get("content") or ""), model)
-                tokens += tokenmod.IMAGE_TOKEN_ESTIMATE * count_image_parts(message.get("content"))
+                tokens += media_tokens(message.get("content"))
                 entries.append((index, tokens))
         protected_total = sum(
             toolstore.count_tokens_safe(content_text(message.get("content") or ""), model)
-            + tokenmod.IMAGE_TOKEN_ESTIMATE * count_image_parts(message.get("content"))
+            + media_tokens(message.get("content"))
             for index, message in enumerate(self.messages)
             if index in protected_indexes
             and message.get("role") == "tool"
             and message.get("tool_name") in self.tool_whitelist
             and not message.get("stripped")
         )
-        total = sum(tokens for _, tokens in entries) + protected_total
+        raw_total = sum(tokens for _, tokens in entries) + protected_total
+        # 水位判断用校准口径（真实 usage 缩放），循环内扣减保持原始口径避免两套单位混算
+        total = self._calibrated(raw_total)
+        protected_calibrated = self._calibrated(protected_total)
         if total <= budget:
             return 0
         target = int(budget * hysteresis)
         # 受保护部分单独就超过目标水位时：驱逐全部未保护项也达不了标，
         # 驱逐量零贡献只白白作废缓存，直接不动历史
-        if protected_total >= target:
+        if protected_calibrated >= target:
             return 0
         need = total - target
         if need < min_release:
             return 0
         evicted = 0
+        remaining = total
         # 体积降序：凑够目标水位所需的最少条数
         for index, tokens in sorted(entries, key=lambda e: -e[1]):
-            if total <= target:
+            if remaining <= target:
                 break
             message = self.messages[index]
             if self._strip_tool_message(message, prefix="白名单外置"):
                 message["stripped"] = True
-                total -= tokens
+                remaining -= self._calibrated(tokens)
                 evicted += 1
         return evicted
 
@@ -1599,6 +1808,45 @@ class Memory:
         except Exception:
             chars = sum(len(content_text(m.get("content"))) for m in payload)
             return max(1, chars // 2)
+
+    def record_usage_calibration(self, api_prompt_tokens, local_estimate: int, model: str = "") -> None:
+        """写入一组 真实/本地 token 比值样本：API usage 是决策的唯一事实源，本地 tiktoken
+        估算在中文/混合文本上偏差可达 ±20-40%，水位判断统一乘滑动均值校正。
+        比值越界（0.3~3.0）视为异常样本（缓存读取口径差异/统计错误）丢弃；模型切换清空窗口。"""
+        try:
+            api = int(api_prompt_tokens or 0)
+            local = int(local_estimate or 0)
+        except (TypeError, ValueError):
+            return
+        if api <= 0 or local <= 0:
+            return
+        model = str(model or "")
+        if model != getattr(self, "_calib_model", ""):
+            self._calib_ratios = []
+            self._calib_model = model
+        ratio = api / local
+        if not 0.3 <= ratio <= 3.0:
+            log.debug("usage 校准样本越界丢弃: api=%d local=%d ratio=%.2f", api, local, ratio)
+            return
+        ratios = getattr(self, "_calib_ratios", None)
+        if ratios is None:
+            ratios = self._calib_ratios = []
+        ratios.append(ratio)
+        del ratios[:-8]
+
+    def estimation_correction(self) -> float:
+        """本地估算→真实 token 的校正系数；无样本返回 1.0（不缩放）"""
+        ratios = getattr(self, "_calib_ratios", None) or []
+        if not ratios:
+            return 1.0
+        return sum(ratios) / len(ratios)
+
+    def _calibrated(self, tokens: int) -> int:
+        """决策口径 token：本地估算 × 校正系数；仅在预算水位判断边界施加，
+        不改 _count_tokens 原始口径（摘要上限/释放计量等仍用原始值，避免双重校准）"""
+        if tokens <= 0:
+            return tokens
+        return int(tokens * self.estimation_correction())
 
     def _round_boundaries(self) -> List[int]:
         """轮次起始索引：一条可见 user 消息开启一轮，轮内包含完整的 tool_calls→tool 序列"""
@@ -1793,7 +2041,7 @@ class Memory:
             body = str(message.get("content") or "")
             # 剥掉注入壳（[上下文压缩摘要] 前缀与归档指针尾注），只留 XML 正文
             body = re.sub(r"^\[上下文压缩摘要[^\]]*\]\s*", "", body)
-            body = re.sub(r"\n\n\[完整历史已归档:[^\]]*\]\s*$", "", body)
+            body = re.sub(r"\n\n\[完整历史已归档:[^\]]*\](\n\[取用:[^\]]*\])?\s*$", "", body)
             if body.strip():
                 prior_texts.append(body.strip())
         if prior_texts:
@@ -1942,7 +2190,10 @@ class Memory:
             self._compress_fail("旧段归档失败，历史保持不变")
             return ""
         self._compress_fail_streak = 0
-        summary_msg["content"] += f"\n\n[完整历史已归档: {archive_path}]"
+        summary_msg["content"] += (
+            f"\n\n[完整历史已归档: {archive_path}]"
+            "\n[取用: 用 recall_archive(pattern=关键词) 检索归档定位片段，再用 read 打开归档文件精读]"
+        )
         self.messages = [summary_msg] + tail
         self._dirty = True
         log.info(
@@ -2006,7 +2257,10 @@ class Memory:
             self._compress_fail("增量切段归档失败，历史保持不变")
             return False
         self._compress_fail_streak = 0
-        summary_msg["content"] += f"\n\n[完整历史已归档: {archive_path}]"
+        summary_msg["content"] += (
+            f"\n\n[完整历史已归档: {archive_path}]"
+            "\n[取用: 用 recall_archive(pattern=关键词) 检索归档定位片段，再用 read 打开归档文件精读]"
+        )
         # 重建：既有摘要原位保留，被压缩消息替换为单个新摘要（插入首个被压缩消息的位置）
         rebuilt = []
         inserted = False
@@ -2099,9 +2353,10 @@ class Memory:
             if self._strip_tool_message(message, prefix="已省略·批量清理"):
                 freed += tokens
                 stripped += 1
-        if stripped:
-            log.info("L1 轻微清理: 批量剥离工具记录%d条 释放约%d token", stripped, freed)
-        return stripped
+        args_compacted = self._compact_stale_call_args(protected | protected_images)
+        if stripped or args_compacted:
+            log.info("L1 轻微清理: 批量剥离工具记录%d条 参数压缩%d条 释放约%d token", stripped, args_compacted, freed)
+        return stripped + args_compacted
 
     def _compression_tiers(self) -> tuple:
         """分级压缩触发水位（占可用输入预算比例）；非法值回落默认并保证单调递增"""
@@ -2119,16 +2374,21 @@ class Memory:
         return light, partial, full
 
     def _partial_cut_index(self, oldest_fraction: float) -> int:
-        """L2 部分压缩的切段点：最老 oldest_fraction 比例轮次的结束索引（按轮次边界对齐，
-        切断点不能落在 tool_calls→tool 配对中间）"""
+        """L2 部分压缩的切段点：多回合按轮次边界对齐，单长回合按原子块（tool_calls→tool）切段。"""
+        frac = min(max(oldest_fraction, 0.2), 0.8)
         boundaries = self._round_boundaries()
-        if len(boundaries) < 4:
-            return 0
-        keep_count = max(1, len(boundaries) - int(len(boundaries) * min(max(oldest_fraction, 0.2), 0.8)))
-        cut_boundary = len(boundaries) - keep_count
-        if cut_boundary <= 0:
-            return 0
-        return boundaries[cut_boundary]
+        if len(boundaries) >= 4:
+            keep_count = max(1, len(boundaries) - int(len(boundaries) * frac))
+            cut_boundary = len(boundaries) - keep_count
+            if cut_boundary > 0:
+                return boundaries[cut_boundary]
+        # 单长回合兜底：工具轮次充足时按原子块切前半段，避免被迫直接触发 L3 全量压缩
+        blocks = self._atomic_blocks()
+        if len(blocks) >= 12:
+            cut_block = max(1, int(len(blocks) * frac))
+            if cut_block < len(blocks) - 2:
+                return blocks[cut_block][0]
+        return 0
 
     def maybe_compress(
         self,
@@ -2155,7 +2415,8 @@ class Memory:
         if budget <= 0:
             return
         light_ratio, partial_ratio, full_ratio = self._compression_tiers()
-        estimate = int(payload_tokens or self.estimate_context_tokens())
+        # build_messages 传入的 payload_tokens 已是校准口径；直接调用（回合末收尾）走此处补齐校准
+        estimate = int(payload_tokens or self._calibrated(self.estimate_context_tokens()))
         light_line = int(budget * light_ratio)
         if estimate < light_line:
             log.debug("未达压缩阈值: 完整请求约%d token / L1线%d token", estimate, light_line)
@@ -2497,6 +2758,8 @@ class Memory:
         # 预算充足时不改写已发送历史，保持前缀稳定以提高缓存命中；
         # 接近压缩阈值才做回合中收敛，收敛后再按完整请求判断是否压缩
         budget = self.request_budget(model)
+        # 决策口径统一校准：本地估算 × usage 校正系数（真实 prompt_tokens 是唯一事实源）
+        payload_tokens = self._calibrated(payload_tokens)
         # 回合中维护是回溯性字节变更（波前之后缓存全废），触发线贴近 L1 清理线：
         # 稀疏的批量事件优于每轮滴水式作废；standard 模式该函数内部直接返回（历史冻结）
         light_ratio, _, _ = self._compression_tiers()
@@ -2504,14 +2767,14 @@ class Memory:
         if not extreme and (maintain_line <= 0 or payload_tokens >= maintain_line):
             self.mid_turn_maintenance()
             messages = self._assemble_messages(extra_system)
-            payload_tokens = self._payload_tokens(messages, model) + tools_tokens
+            payload_tokens = self._calibrated(self._payload_tokens(messages, model) + tools_tokens)
         # 保护集本身可能撑爆预算（图片/大 read 都是"最新"）：压缩前先驱逐受保护的大消息，
         # 压缩的尾段保留这些消息，不先驱逐则压缩后仍会超限
         limit = int(budget * self.compress_threshold) if budget > 0 else 0
         if limit > 0 and payload_tokens >= limit and self._evict_protected_overflow(model, payload_tokens - int(limit * 0.75)):
             messages = self._assemble_messages(extra_system)
-            payload_tokens = self._payload_tokens(messages, model) + tools_tokens
-        history_tokens = self._count_tokens(self.messages, model)
+            payload_tokens = self._calibrated(self._payload_tokens(messages, model) + tools_tokens)
+        history_tokens = self._calibrated(self._count_tokens(self.messages, model))
         before_history = self.messages
         self.maybe_compress(
             llm_fn=self._llm_fn,
@@ -2522,7 +2785,7 @@ class Memory:
         if self.messages is not before_history:
             messages = self._assemble_messages(extra_system)
             budget = self.request_budget(model)
-            remaining = self._payload_tokens(messages, model) + tools_tokens
+            remaining = self._calibrated(self._payload_tokens(messages, model) + tools_tokens)
             if budget > 0 and remaining >= int(budget * self.compress_threshold):
                 log.warn(
                     "压缩后完整请求仍约%d token（预算%d），可能因固定内容或保护集过大",
@@ -2583,6 +2846,7 @@ class Memory:
             "steps": self.steps,
             "revision": self.revision,
             "cleared_at": self.cleared_at,
+            "activated_tools": list(self.activated_tools),
         }
         try:
             path = session_store.save_session_data(self.sessions_dir, data)
@@ -2601,6 +2865,8 @@ class Memory:
         self.session_title = data.get("title") or ""
         self.revision = session_store.revision_of(data)
         self.cleared_at = str(data.get("cleared_at") or "")
+        raw_active = data.get("activated_tools")
+        self.activated_tools = [str(n) for n in raw_active] if isinstance(raw_active, list) else []
         messages = data.get("messages")
         self.messages = list(messages) if isinstance(messages, list) else []
         plan = data.get("plan")
@@ -2631,6 +2897,7 @@ class Memory:
         self.session_title = ""
         self.revision = 0
         self.cleared_at = ""
+        self.activated_tools = []
         self.messages.clear()
         self.plan = {"title": "", "complexity": "low", "content": "", "status": "empty"}
         self.steps = []
@@ -2664,6 +2931,7 @@ class Memory:
         self.session_title = ""
         self.revision += 1
         self.cleared_at = datetime.now().isoformat(timespec="seconds")
+        self.activated_tools = []
         self._dirty = True
         if callable(self._context_reset):
             self._context_reset()

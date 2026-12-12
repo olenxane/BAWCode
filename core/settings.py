@@ -876,6 +876,16 @@ class SettingsPanelMixin(UiState):
         if self.settings_edit is not None:
             self.render()
 
+    def _settings_discard_draft(self, config, mode_before: str) -> None:
+        """Esc 放弃路径的统一收尾：还原面板打开前的访问模式（选择在面板内即时生效
+        属预览语义，放弃保存就不该残留权限变更）；模型增改/删除工作副本同为草稿销毁。"""
+        if mode_before and str(getattr(self, "mode", "") or "") != mode_before:
+            self.mode = mode_before
+        if mode_before and getattr(self, "config", None) is not None and str(config.mode or "") != mode_before:
+            config.mode = mode_before
+        self.settings_model_work = {}
+        self.settings_model_removed = {}
+
     def show_settings_form(self, config) -> dict:
         """设置页：↑↓ 移动 · ←→ 修改选项 · Tab 切标签 · Enter 保存并退出 · Esc 放弃"""
         self.settings_mode = True
@@ -897,6 +907,9 @@ class SettingsPanelMixin(UiState):
         self._settings_model_scratch_name = ""
         self.settings_edit = None
         self._settings_reset_at = 0.0
+        # 打开时快照：访问模式选择在面板内即时生效（预览语义），Esc 放弃时必须还原，
+        # 否则"未保存"的浏览动作已实质改变运行权限；模型工作副本同为草稿随取消销毁
+        mode_before = str(getattr(self, "mode", "") or getattr(config, "mode", "") or "")
         self._build_settings_fields(config)
         self._settings_baseline = self._settings_snapshot(config)
         self._settings_esc_stage = 0
@@ -941,10 +954,12 @@ class SettingsPanelMixin(UiState):
                     self.render()
                     continue
                 self.settings_mode = False
+                self._settings_discard_draft(config, mode_before)
                 return {}
             if kind == "escape":
                 if self._settings_esc_stage == 1:
                     self.settings_mode = False
+                    self._settings_discard_draft(config, mode_before)
                     return {}
                 if self._settings_is_dirty(config):
                     self._settings_esc_stage = 1
@@ -952,6 +967,7 @@ class SettingsPanelMixin(UiState):
                     self.render()
                     continue
                 self.settings_mode = False
+                self._settings_discard_draft(config, mode_before)
                 return {}
             if self._settings_esc_stage == 1:
                 if kind in ("submit", "submit_ctrl"):
@@ -1753,6 +1769,9 @@ class SettingsPanelMixin(UiState):
         if not pid:
             self.settings_notice = "provider_id 为空，已取消"
             return
+        if config.find_provider(pid):
+            self.settings_notice = f"提供商 {pid} 已存在，未创建（直接切换编辑目标即可）"
+            return
         config.add_or_update_provider(
             {
                 "provider_id": pid,
@@ -1798,7 +1817,16 @@ class SettingsPanelMixin(UiState):
         self._settings_capture_model_scratch(config)
         s = self.settings_scratch
         # 提供商
+        is_new_form = str(s.get("switch_provider") or "") == "(新建)"
         pid = s.get("provider_id") or self.settings_provider_id or config.data.get("active_provider_id")
+        skip_provider = False
+        if not pid and is_new_form:
+            # 新建表单未命名即保存：空 provider_id 绝不能落库，更不能沿"回落到激活
+            # 提供商"的路径用空白表单覆盖现有提供商的密钥与端点；仅跳过提供商段，
+            # 系统/快捷键等其它页的改动照常保存
+            skip_provider = True
+            pid = config.data.get("active_provider_id")
+            self.settings_notice = "新建提供商未命名，提供商部分未保存（其余改动已保存）"
         provider = {
             "provider_id": str(pid),
             "name": str(s.get("provider_name") or pid),
@@ -1814,7 +1842,8 @@ class SettingsPanelMixin(UiState):
         existing = config.find_provider(str(pid))
         provider["models"] = self._provider_live_models(config, str(pid))
         provider["default_model_id"] = s.get("default_model_id") or (existing or {}).get("default_model_id")
-        config.add_or_update_provider(provider)
+        if not skip_provider:
+            config.add_or_update_provider(provider)
         # 激活提供商
         self._settings_apply_active_provider(config)
         config.apply_active()
@@ -1861,6 +1890,10 @@ class SettingsPanelMixin(UiState):
             self.keys[field["key"]] = binding
         config.apply_active()
         config.save()
+        # 已提交提供商的草稿落库即销毁；其它提供商的未提交工作副本仍属本次面板会话
+        # 的草稿，保留到面板关闭（取消路径统一销毁）
+        self.settings_model_work.pop(str(pid), None)
+        self.settings_model_removed.pop(str(pid), None)
         updates["model_name"] = config.model_name
         updates["task_models"] = config.task_models()
         return updates

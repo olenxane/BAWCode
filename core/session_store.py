@@ -89,6 +89,8 @@ def list_sessions(directory: Path) -> List[dict]:
             continue
         if not isinstance(data, dict):
             continue
+        if data.get("kind") or "-precompact-" in path.name:
+            continue
         items.append(
             {
                 "id": data.get("id") or path.stem,
@@ -197,6 +199,9 @@ def heal_orphan_tool_calls(messages: list) -> int:
 
 def load_session_data(directory: Path, session_id: str) -> Optional[dict]:
     """按 id 加载完整会话数据（messages/plan/steps 原样，孤儿 tool_calls 顺带修复）"""
+    if isinstance(session_id, str) and "-precompact-" in session_id:
+        log.warn("拒绝按压缩归档名加载会话: %s", session_id)
+        return None
     path = session_path(directory, session_id)
     if path is None:
         log.warn("会话标识非法")
@@ -218,6 +223,9 @@ def load_session_data(directory: Path, session_id: str) -> Optional[dict]:
 
 def delete_session_data(directory: Path, session_id: str) -> bool:
     """删除会话文件；文件不存在返回 False"""
+    if isinstance(session_id, str) and "-precompact-" in session_id:
+        log.warn("拒绝按压缩归档名删除会话: %s", session_id)
+        return False
     path = session_path(directory, session_id)
     if path is None:
         log.warn("会话标识非法")
@@ -235,6 +243,8 @@ def delete_session_data(directory: Path, session_id: str) -> bool:
 
 def clear_session_artifacts(config, project_id: str, session_id: str) -> dict:
     """清理单个项目会话的持久化内容并逐项返回结果。"""
+    if isinstance(session_id, str) and "-precompact-" in session_id:
+        return {"ok": False, "message": "压缩归档不是会话，拒绝清理", "resources": {}}
     directory = sessions_dir(config, project_id)
     path = session_path(directory, session_id)
     if path is None:

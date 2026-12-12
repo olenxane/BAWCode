@@ -19,11 +19,13 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
 from core import memory as memory_mod
+from core import parallel
 from core import policy
 from core import prompt_loader
 from core import register
 from core import snapshot as snapshot_mod
 from core import subagent as subagent_mod
+from core import toolsearch
 from core.llm import CANCELLED, reasoning_field_of
 from core.log import get_logger
 from core.tools import SpinGuard
@@ -204,7 +206,7 @@ def _remeasure(turn: TurnContext) -> None:
         msgs = turn.session.assemble_payload(turn.system_prompt_text or None)
         turn.llm.meter.measure_context(
             msgs,
-            tools_grouped=register.get_tool_defs_grouped(),
+            tools_grouped=toolsearch.visible_defs(turn.config, getattr(turn.session, "activated_tools", None)),
             system_parts=turn.system_prompt_parts,
         )
     except Exception as e:
@@ -222,6 +224,9 @@ def tool_loop(turn: TurnContext, extra_system: Optional[str], max_rounds: int, m
     config.workflow.max_total_rounds 是可选的兜底保险丝（0/负数 = 不启用）：
     空转计数器（SpinGuard——重复/近似重复输出才开始计数，整轮全新结果清零）计满config.workflow.spin_kill_count 才终止回合"""
     io, session, llm = turn.io, turn.session, turn.llm
+    if not isinstance(getattr(session, "activated_tools", None), list):
+        session.activated_tools = []
+    activated_tools = session.activated_tools
     if tool_filter is None:
         tool_filter = getattr(turn, "tool_filter", None)  # 回合级过滤器（后台工作流实例挂载）
     wf_cfg = (getattr(turn.config, "data", None) or {}).get("workflow") or {}
@@ -282,13 +287,13 @@ def tool_loop(turn: TurnContext, extra_system: Optional[str], max_rounds: int, m
             io.phase("思考中")
             drain_injections(turn)  # 回合中插话：并入本回合，下一轮模型即看到
             _autosave_tick()
-            builtin_defs, mcp_defs = register.get_tool_defs_grouped()
+            builtin_defs, mcp_defs = toolsearch.visible_defs(turn.config, activated_tools)
             if tool_filter is not None:
                 builtin_defs = [d for d in builtin_defs if tool_filter(str(d["function"].get("name") or ""))]
                 mcp_defs = [d for d in mcp_defs if tool_filter(str(d["function"].get("name") or ""))]
             tool_defs = builtin_defs + mcp_defs
             payload = session.build_messages(extra_system=extra_system, tools=tool_defs, model=model)
-            llm.meter.measure_context(
+            local_est = llm.meter.measure_context(
                 payload,
                 tools_grouped=(builtin_defs, mcp_defs),
                 system_parts=turn.system_prompt_parts,
@@ -306,6 +311,17 @@ def tool_loop(turn: TurnContext, extra_system: Optional[str], max_rounds: int, m
             io.clear_stream()  # 树尾直播收口：正式消息按现有路径入库
             if turn.app is not None:
                 turn.app.token_meter = llm.meter
+            # usage 校准采样：API 真实 prompt_tokens / 本地估算 的比值喂给会话决策层，
+            # 压缩/维护/驱逐水位按真实口径缩放；本地估算含工具定义（与 API 口径对齐）
+            if not response.get("error"):
+                raw = response.get("raw")
+                usage = raw.get("usage") if isinstance(raw, dict) else None
+                api_prompt = int((usage or {}).get("prompt_tokens") or 0) if isinstance(usage, dict) else 0
+                if api_prompt > 0:
+                    tools_est = int(llm.meter.breakdown.get("tools", 0)) + int(llm.meter.breakdown.get("mcp", 0))
+                    record_calib = getattr(session, "record_usage_calibration", None)
+                    if callable(record_calib):
+                        record_calib(api_prompt, int(local_est or 0) + tools_est, model or getattr(turn.config, "model_name", "") or "")
             if response.get("error") == CANCELLED or io.cancelled():
                 raise TurnInterrupt()
             if response.get("error") and io.wait_llm_retry is not None:
@@ -410,9 +426,47 @@ def tool_loop(turn: TurnContext, extra_system: Optional[str], max_rounds: int, m
         round_results = []
         log.debug("第%d轮返回 %d 个工具调用", round_no, len(tool_calls))
         #task工具自身已立即提交后台任务；同轮多个task自然连续返回，不在此join
+        par_enabled, par_workers, par_tools = parallel.settings(turn.config)
+        skip_until = 0
+        scope_guard = toolsearch.activation_scope(activated_tools, turn.config)
+        scope_guard.__enter__()
         try:
-            for call in tool_calls:
+            for pos, call in enumerate(tool_calls):
+                if pos < skip_until:
+                    continue
                 check_cancel(turn)
+                call_name = str(call.get("name") or "")
+                if (
+                    call_name != toolsearch.TOOL_SEARCH_NAME
+                    and call_name not in activated_tools
+                    and toolsearch.is_deferred(call_name, turn.config)
+                    and (tool_filter is None or tool_filter(call_name))
+                ):
+                    toolsearch.activate(activated_tools, [call_name], toolsearch.max_results(turn.config))
+                    log.info("直接调用未激活的延迟工具，自动激活: %s", call_name)
+                if par_enabled:
+                    group_end = parallel.take_group(
+                        tool_calls, pos,
+                        lambda c: parallel.eligible_call(c, par_tools, llm.evaluate_tool, tool_filter),
+                    )
+                    if group_end - pos >= 2:
+                        group = tool_calls[pos:group_end]
+                        skip_until = group_end
+                        io.phase(f"并行工具调用中 · {len(group)}个")
+                        outcomes = parallel.run_group(group, llm.execute_approved_tool, par_workers, io.cancelled)
+                        for done_call, outcome in zip(group, outcomes):
+                            if outcome is None:
+                                break
+                            msg = session.add_tool_result(
+                                done_call, outcome["content"], outcome.get("images"), outcome.get("audios")
+                            )
+                            registered += 1
+                            if msg:
+                                round_results.append(msg)
+                            io.status(f"工具 {registered}/{len(tool_calls)} 完成 · {done_call.get('name')}")
+                        check_cancel(turn)
+                        _autosave_tick()
+                        continue
                 # 执行期硬拦截：工具面过滤不只作用于 defs（防模型幻觉调用绕过
                 # 递归防线——task/workflow 等被剔除的名字即使被凭空调用也不执行）
                 if tool_filter is not None and not tool_filter(str(call.get("name") or "")):
@@ -446,7 +500,7 @@ def tool_loop(turn: TurnContext, extra_system: Optional[str], max_rounds: int, m
                         result = io.tool_confirm(call)
                 else:
                     result = {"content": policy.default_reject_message(reason)}
-                msg = session.add_tool_result(call, result["content"], result.get("images"))
+                msg = session.add_tool_result(call, result["content"], result.get("images"), result.get("audios"))
                 registered += 1
                 if msg:
                     round_results.append(msg)
@@ -454,6 +508,7 @@ def tool_loop(turn: TurnContext, extra_system: Optional[str], max_rounds: int, m
                 io.status(f"工具 {registered}/{len(tool_calls)} 完成 · {call.get('name')}")
                 _autosave_tick()
         finally:
+            scope_guard.__exit__(None, None, None)
             # 中断或异常时补齐尚未返回的调用，保持协议配对
             for call in tool_calls[registered:]:
                 session.add_tool_result(call, "[回合中断，该调用未获得结果]")

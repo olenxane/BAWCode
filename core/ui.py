@@ -1457,13 +1457,23 @@ class TuiApp(SettingsPanelMixin, RenderMixin):
             return
 
         # 文件快照联动：被移除回合存在快照时询问（无快照直接回退，不弹框）。
-        # 阈值 cut-1：锚点为用户消息（节点保留）时该回合的文件改动同样随移除；
-        # 锚点更早时回合整体移除，也满足 msg_index >= cut-1
+        # 打标消息按 turn_id 精确锚定（压缩原位替换后位置序号漂移，阈值匹配会误伤
+        # 不相关回合）；全部被移除消息都无打标的纯旧会话才回落 msg_index 阈值匹配：
+        # 混合态下宁缺毋滥——还原错文件比漏还原危害大
+        removed_msgs = session.messages[cut:]
         affected: List[dict] = []
         try:
-            affected = snapshot_mod.turns_from_msg_index(
-                session.config, session.project_id, session.session_id, cut - 1
-            )
+            stamped_ids = {
+                str(m.get("turn_id")) for m in removed_msgs if m.get("turn_id")
+            }
+            if stamped_ids:
+                affected = snapshot_mod.turns_from_ids(
+                    session.config, session.project_id, session.session_id, stamped_ids
+                )
+            else:
+                affected = snapshot_mod.turns_from_msg_index(
+                    session.config, session.project_id, session.session_id, cut - 1
+                )
         except Exception as exc:
             log.warn("快照联动查询失败: %r", exc)
         link_files = False

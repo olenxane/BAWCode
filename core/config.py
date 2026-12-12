@@ -113,7 +113,7 @@ def default_config() -> dict:
             "longterm_path": "data/memory.json",
             "longterm_dir": "data/memory",
             "auto_compress": True,
-            "compress_threshold": 0.8,
+            "compress_threshold": 0.85,
             # 压缩保留尾段 token 预算（最近轮次原文不压缩，按轮次边界切尾，至少保留最后一轮）
             "compress_keep_recent_tokens": 16384,
             # 摘要硬上限 token，超限则放弃本次压缩
@@ -123,8 +123,8 @@ def default_config() -> dict:
             # 压缩后的目标水位占可用输入预算的比例；尾段预算同时受 compress_keep_recent_tokens 限制
             "compress_target_ratio": 0.45,
             # 分级压缩触发水位：L1 轻微清理=批量剥离最老未保护工具结果；L2 部分压缩=最老一半轮次增量压缩为追加摘要；L3 全量压缩=压缩到目标水位
-            "compress_light_ratio": 0.70,
-            "compress_partial_ratio": 0.85,
+            "compress_light_ratio": 0.55,
+            "compress_partial_ratio": 0.70,
             # 部分压缩每次压缩最老轮次的比例
             "compress_partial_oldest_fraction": 0.5,
         },
@@ -149,6 +149,7 @@ def default_config() -> dict:
             "inline_limit_tokens": 4096,
             "large_tools": ["read", "search", "write", "edit_file", "load_skill", "webfetch"],
             "inline_limit_tokens_large": 4096,
+            "inline_limit_tokens_read": 8192,
             "persist_dir": "data/toolcalls",
             "strip_keep_recent": 6,
             # 上下文优化模式：0=standard（历史字节冻结，仅在压缩分级处稀疏批量清理，缓存友好）
@@ -173,8 +174,12 @@ def default_config() -> dict:
             "strip_call_args_min_chars": 512,
             # 读图前把长边缩到该像素（需 Pillow，缺失则原样发送）；0=不缩放
             "image_max_edge": 1568,
+            # read 工具读取音频的单文件大小上限（MB）
+            "audio_max_mb": 12,
             # 单张图片的 token 估算（影响压缩触发与白名单预算，宁高勿低）
             "image_token_estimate": 1600,
+            # 单段音频的 token 估算（时长未知，按常数计价）
+            "audio_token_estimate": 3000,
             # 完整请求超压缩阈值时，压缩前先驱逐受保护的大消息（最近一个工具轮除外）
             "evict_protected_overflow": True,
         },
@@ -246,10 +251,18 @@ def default_config() -> dict:
         # ask_user_timeout 为询问用户弹框的自动超时开关（bool，开启固定 5 分钟；数字配置 >0 视为开）；
         # default_shell 为 execute_command 默认执行器 core/shells.py：cmd/git_bash/powershell，
         # 执行时可用 shell 参数单次覆盖，执行器未安装直接报错不静默切换。
+        # deferred_loading 为工具分级加载总开关（core/toolsearch.py）：低频内置工具与 MCP 工具定义不随请求携带，
+        # 经 tool_search 按需激活；deferred_tools 覆盖内置延迟名单，defer_mcp 控制 MCP 是否延迟，max_search_results 为单次激活上限。
+        # parallel 为同轮只读工具并发执行开关（core/parallel.py），max_parallel 为并发上限，parallel_tools 覆盖可并行名单。
         "tools": {
             "max_timeout": 1200,
             "ask_user_timeout": True,
             "default_shell": "cmd",
+            "deferred_loading": True,
+            "defer_mcp": True,
+            "max_search_results": 5,
+            "parallel": True,
+            "max_parallel": 6,
         },
         # MCP 客户端（core/mcp.py）：把外部 MCP 服务器的工具桥接进本机工具循环。
         # enabled=false 不连接不注册（模型侧完全不可见）。servers 每项：stdio 用
@@ -1122,6 +1135,7 @@ class Config:
         self.max_tokens = model_row.get("max_tokens", 2048) if model_row else 2048
         self.modalities = list((model_row or {}).get("modalities") or ["text"])
         self.supports_vision = "vision" in self.modalities
+        self.supports_audio = "audio" in self.modalities
         self.balance_url = provider.get("balance_url", "")
         system = self.data.get("system", {})
         self.font_size = system.get("font_size", 16)

@@ -5,6 +5,7 @@ import json
 import os
 import re
 import tempfile
+import threading
 import time
 from pathlib import Path
 from typing import Optional
@@ -54,6 +55,68 @@ def slice_to_tokens(text: str, cap: int, model: str = "") -> str:
         return text if len(text) <= keep else text[:keep]
 
 
+def slice_head_tail(text: str, cap: int, model: str = "", tail_ratio: float = 0.4) -> str:
+    """头尾双段切片：头部占 (1-tail_ratio)、尾部占 tail_ratio，中间省略段标注字符数。
+
+    命令输出的报错与结论几乎恒在末尾，纯头部截断把最有信息量的部分丢掉，
+    模型只剩盲猜或全量重读两条路；尾部固定占比小头防头重脚轻。"""
+    if cap <= 0 or not text:
+        return ""
+    tail_ratio = min(max(float(tail_ratio), 0.1), 0.8)
+    try:
+        enc = token_mod._encoding_for_model(model)
+        if enc is None:
+            raise RuntimeError("tiktoken 不可用")
+        ids = enc.encode(text, disallowed_special=())
+        if len(ids) <= cap:
+            return text
+        head_cap = max(1, int(cap * (1 - tail_ratio)))
+        tail_cap = max(1, cap - head_cap)
+        head = enc.decode(ids[:head_cap])
+        tail = enc.decode(ids[-tail_cap:])
+        omitted_chars = len(text) - len(head) - len(tail)
+        return f"{head}\n…[省略中间约{max(0, omitted_chars)}字符]…\n{tail}"
+    except Exception:
+        keep = cap * 2
+        if len(text) <= keep:
+            return text
+        head_keep = max(1, int(keep * (1 - tail_ratio)))
+        tail_keep = max(1, keep - head_keep)
+        omitted = len(text) - head_keep - tail_keep
+        return f"{text[:head_keep]}\n…[省略中间约{max(0, omitted)}字符]…\n{text[-tail_keep:]}"
+
+
+_READ_LINE_NO_RE = re.compile(r"^\s*(\d+)\| ?")
+
+
+def slice_read_head(text: str, cap: int, model: str = "", file_path: str = "") -> str:
+    """read 结果的行内切片：只留头部并在行边界截断，末尾给出按原文件行号续读的指令。
+
+    源码的中间段对模型最有价值，头尾双段会把它丢掉；续读提示指向原文件与原行号，
+    免去模型换算外置文件行号（外置文件前几行是元数据）的一步。"""
+    if cap <= 0 or not text:
+        return ""
+    head = slice_to_tokens(text, cap, model)
+    if len(head) >= len(text):
+        return text
+    cut = head.rfind("\n")
+    if cut > 0:
+        head = head[:cut]
+    last_no = 0
+    for line in reversed(head.splitlines()):
+        match = _READ_LINE_NO_RE.match(line)
+        if match:
+            last_no = int(match.group(1))
+            break
+    if not last_no:
+        return slice_head_tail(text, cap, model)
+    target = file_path or "<file_path>"
+    return (
+        f"{head}\n…[行内仅显示至第{last_no}行（上限{cap} token），其后内容未展示；"
+        f"继续读取: read(file_path={json.dumps(target, ensure_ascii=False)}, offset={last_no + 1}, limit=150)]"
+    )
+
+
 def persist(
     config,
     project_id: str,
@@ -69,11 +132,15 @@ def persist(
         return None
     directory = store_dir(config, project_id, session_id)
     digest = hashlib.sha256(call_id.encode("utf-8")).hexdigest()
-    path = directory / f"call-{digest}.txt"
+    path = directory / f"call-{digest[:16]}.txt"
     if path.exists():
         if path.is_file() and path.resolve().parent == directory.resolve():
             return path
         return None
+    # 兼容旧版 64 位哈希文件名
+    legacy_long = directory / f"call-{digest}.txt"
+    if legacy_long.is_file() and legacy_long.resolve().parent == directory.resolve():
+        return legacy_long
     # 旧记录直接定位，不遍历会话目录
     if re.fullmatch(r'[^\\/:*?"<>|\x00-\x1f]{1,200}', call_id) and call_id not in (".", ".."):
         legacy = directory / f"{call_id}.txt"
@@ -214,6 +281,7 @@ _LEDGER_MAX_ENTRIES = 32
 _LEDGER_SNAPSHOT_MAX_CHARS = 2_000_000
 _LEDGER_DIFF_MAX_LINES = 20000
 _ledger: dict = {}
+_ledger_lock = threading.RLock()
 
 
 def _ledger_key(path: Path) -> str:
@@ -229,7 +297,8 @@ def _file_md5(path: Path) -> str:
 
 def ledger_reset() -> None:
     """清空台账，会话初始化/切换/清空时调用，防跨会话串状态"""
-    _ledger.clear()
+    with _ledger_lock:
+        _ledger.clear()
 
 
 def ledger_register(path: Path, text: str = "", source: str = "") -> None:
@@ -240,8 +309,7 @@ def ledger_register(path: Path, text: str = "", source: str = "") -> None:
     except OSError as e:
         log.warn("台账登记失败（文件不可 stat）: %s (%s)", path, e)
         return
-    _ledger.pop(key, None)  # 重插维持 LRU 新鲜度
-    _ledger[key] = {
+    entry = {
         "md5": _file_md5(path),
         "mtime_ns": st.st_mtime_ns,
         "size": st.st_size,
@@ -249,14 +317,18 @@ def ledger_register(path: Path, text: str = "", source: str = "") -> None:
         "source": source or "-",
         "snapshot": (text or "")[:_LEDGER_SNAPSHOT_MAX_CHARS] if text else "",
     }
-    while len(_ledger) > _LEDGER_MAX_ENTRIES:
-        _ledger.pop(next(iter(_ledger)))
-    log.debug("台账登记: %s（来源=%s，%d行）", path, source or "-", _ledger[key]["total_lines"])
+    with _ledger_lock:
+        _ledger.pop(key, None)  # 重插维持 LRU 新鲜度
+        _ledger[key] = entry
+        while len(_ledger) > _LEDGER_MAX_ENTRIES:
+            _ledger.pop(next(iter(_ledger)))
+    log.debug("台账登记: %s（来源=%s，%d行）", path, source or "-", entry["total_lines"])
 
 
 def ledger_fresh_hint(path: Path) -> str:
     """剥离 read 记录时的新鲜度提示，仅比 mtime/size，不做全文哈希"""
-    entry = _ledger.get(_ledger_key(path))
+    with _ledger_lock:
+        entry = _ledger.get(_ledger_key(path))
     if entry is None:
         return "文件不在台账中，edit_file 前请先 read"
     try:
@@ -264,13 +336,14 @@ def ledger_fresh_hint(path: Path) -> str:
     except OSError:
         return "文件已不存在，请先确认路径"
     if st.st_mtime_ns == entry["mtime_ns"] and st.st_size == entry["size"]:
-        return "文件自上次读取未变化（仍新鲜），可直接 edit_file"
-    return "文件 mtime/size 与上次读取不符（可能已变化），edit_file 前请重新 read"
+        return "未变·可直接edit"
+    return "已改·edit前请read"
 
 
 def ledger_check(path: Path) -> Optional[str]:
     """edit/位置写入门禁：返回 None=放行，否则为拒绝消息，含原因、变更区间与窄读建议"""
-    entry = _ledger.get(_ledger_key(path))
+    with _ledger_lock:
+        entry = _ledger.get(_ledger_key(path))
     if entry is None:
         # 二进制文件 read 不登记，若照常引导先 read 会让模型在 edit 与 read 间死循环，先做 NUL 探测给终局答复
         try:
@@ -312,7 +385,8 @@ def ledger_check(path: Path) -> Optional[str]:
 
 def ledger_diff_regions(path: Path, max_regions: int = 5) -> tuple:
     """当前磁盘内容与上次快照的变更区间，新文件行号口径，附变更行数；快照不可用返回空"""
-    entry = _ledger.get(_ledger_key(path))
+    with _ledger_lock:
+        entry = _ledger.get(_ledger_key(path))
     old_text = (entry or {}).get("snapshot") or ""
     if not old_text:
         return [], 0

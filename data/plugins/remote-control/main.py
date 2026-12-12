@@ -429,13 +429,18 @@ def setup(ctx: PluginContext):
 
     def _status_line() -> str:
         exp = str(st.key_data.get("expires_at", "")).replace("T", " ")
+        try:
+            expired = datetime.fromisoformat(str(st.key_data.get("expires_at") or "")) <= datetime.now()
+        except (TypeError, ValueError):
+            expired = True
+        exp_state = f"密钥有效期至 {exp}" + ("（已过期：现有连接已断开，/remote revoke 重置密钥后重发链接）" if expired else "")
         pwd_state = "已启用（无密钥直接访问进入登录页）" if _login_password() else "未设置（/settings → 插件 可配置）"
         if st.httpd is None:
             return (f"远程控制服务未运行（/remote on 启动）\n"
-                    f"密钥有效期至 {exp}\n密码登录: {pwd_state}")
+                    f"{exp_state}\n密码登录: {pwd_state}")
         return (
             f"远程控制链接: {_link()}\n"
-            f"服务 {bind}:{port} · 浏览器在线 {len(st.clients)} · 密钥有效期至 {exp}\n"
+            f"服务 {bind}:{port} · 浏览器在线 {len(st.clients)} · {exp_state}\n"
             f"密码登录: {pwd_state}\n"
             "（同一局域网的手机/电脑浏览器打开即可远程查看与控制）"
         )
@@ -1392,6 +1397,9 @@ def setup(ctx: PluginContext):
     # 回合进行中拒绝的会话结构操作（与主循环口径一致）
     _CMD_BUSY_BLOCKED = {"/clear", "/new", "/resume", "/undo", "/clear-trash"}
 
+    def _norm_url(u) -> str:
+        return str(u or "").strip().rstrip("/").lower()
+
     def _provider_models(data: dict) -> dict:
         url = data.get("base_url", "")
         key = data.get("api_key", "")
@@ -1400,9 +1408,17 @@ def setup(ctx: PluginContext):
         url = url.strip()
         key = key.strip()
         if not key:
-            # 网页端不持有已存密钥，留空时取该提供商已保存的值
+            # 网页端不持有已存密钥，留空时取该提供商已保存的值——仅限表单 base_url
+            # 与已存提供商端点一致：任意指向第三方主机的表单值若也能借用已存密钥，
+            # 等于把明文 key 发到任意外部服务（鉴权会话内一次点击即外泄）
             saved = ctx.config.find_provider(str(data.get("provider_id") or "")) or {}
-            key = str(saved.get("api_key") or "")
+            saved_url = _norm_url(saved.get("base_url"))
+            saved_key = str(saved.get("api_key") or "")
+            if saved_key:
+                if saved_url and _norm_url(url) == saved_url:
+                    key = saved_key
+                else:
+                    return {"ok": False, "message": "端点与已存提供商不一致，请显式填写 api_key"}
         try:
             from openai import OpenAI
 
@@ -1894,7 +1910,17 @@ def setup(ctx: PluginContext):
         expected = _make_login_token(expires, password)
         return hmac.compare_digest(expected.encode("ascii"), token.encode("utf-8"))
 
+    def _key_expired() -> bool:
+        """密钥是否过期：硬校验点（鉴权/SSE）逐次判定，不只依赖装载时的一次检查"""
+        exp = str(st.key_data.get("expires_at") or "")
+        try:
+            return datetime.fromisoformat(exp) <= datetime.now()
+        except (TypeError, ValueError):
+            return True
+
     def _credential_valid(value: str) -> bool:
+        if _key_expired():
+            return False
         real = str(st.key_data.get("key") or "")
         if real and hmac.compare_digest(real.encode("utf-8"), value.encode("utf-8")):
             return True
@@ -2179,7 +2205,7 @@ def setup(ctx: PluginContext):
                             raw = client_q.get(timeout=SSE_HEARTBEAT)
                         except queue.Empty:
                             raw = None
-                        if st.shutdown_flag.is_set() or client[1] != st.key_epoch:
+                        if st.shutdown_flag.is_set() or client[1] != st.key_epoch or _key_expired():
                             break
                         try:
                             if raw is None:
@@ -2468,6 +2494,10 @@ def setup(ctx: PluginContext):
 
     if ctx.settings.get("enabled", True):
         result = _start_server()
-        ctx.log.info("remote-control 装载完成: %s", result.splitlines()[0] if result else "")
+        # 日志不落完整链接：首行含 ?key= 明文密钥，日志文件/终端回卷即长期泄漏面
+        if st.httpd is not None:
+            ctx.log.info("remote-control 装载完成: 服务 %s:%s 已启动（完整链接用 /remote 查看）", bind, port)
+        else:
+            ctx.log.info("remote-control 装载完成: %s", result.splitlines()[0] if result else "")
     else:
         ctx.log.info("remote-control 服务按配置关闭（enabled=false），/remote on 可手动启动")

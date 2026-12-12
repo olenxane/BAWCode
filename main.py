@@ -918,6 +918,13 @@ def _register_commands(llm: LLM, session, config: Config, app) -> None:
             lines.append(f"  {'合计':<12} {total:>8}")
         if window > 0 and total > 0:
             lines.append(f"  窗口占用: {total}/{window} ({total * 100 / window:.1f}%)")
+        correction_fn = getattr(ctx["session"], "estimation_correction", None)
+        if callable(correction_fn):
+            samples = len(getattr(ctx["session"], "_calib_ratios", []))
+            if samples:
+                lines.append(f"  usage 校准: ×{correction_fn():.2f}（{samples}个样本，水位判断按真实口径缩放）")
+            else:
+                lines.append("  usage 校准: 无样本（待首轮 API usage 返回）")
         _echo(ctx, "\n".join(lines), mtype="help")
         ctx["app"].token_meter = meter
         return True
@@ -1264,6 +1271,7 @@ def _agent_turn(llm: LLM, session, user_text: str, app, runner=None) -> None:
                 runner._active_is_background_call = False
                 runner._active_same_turn_call = False
                 runner._continuing_pending = False
+        session.active_turn_id = ""
 
         # 挂起时不整理上下文：保留完整失败轮次，供命令/模型切换与后台通知后重用。
         if not failed_pending and pending_to_discard is None:
@@ -1324,13 +1332,30 @@ def _hold_failed_turn(session, app, runner) -> None:
 
 
 def _rollback_failed_turn(session, app, runner, snap=None, pending=None) -> None:
-    """显式丢弃已挂起的失败回合：截断会话并按逆序还原挂起期间的文件快照，不回填输入。"""
+    """显式丢弃已挂起的失败回合：截断会话并按逆序还原挂起期间的文件快照，不回填输入。
+
+    截断按 turn_id 锚定：压缩会原位替换 self.messages 使位置序号漂移，挂起期间
+    记录的 start_index 不可信；消息写入时焊入的 turn_id 不可变，找到首条属于本回合
+    的消息即截断点。无打标的旧会话回落位置截断（压缩过的旧会话仍可能偏差，属遗留窗口）。"""
     state = pending or getattr(runner, "pending_failed_turn", None)
     start = int((state or {}).get("start_index", getattr(runner, "turn_start_index", -1)))
     removed = 0
-    if 0 <= start <= len(session.messages):
-        removed = len(session.messages) - start
-        del session.messages[start:]
+    ids = {
+        str(tid) for tid in ((state or {}).get("turn_ids") or [(state or {}).get("turn_id")] or [])
+        if tid
+    }
+    anchor = -1
+    if ids:
+        for i, msg in enumerate(session.messages):
+            if str(msg.get("turn_id") or "") in ids:
+                anchor = i
+                break
+    cut = anchor if anchor >= 0 else start
+    if 0 <= cut <= len(session.messages):
+        removed = len(session.messages) - cut
+        del session.messages[cut:]
+    elif ids and anchor < 0:
+        log.warn("挂起回合截断点失效：turn_id 无匹配且位置越界，跳过消息截断（文件快照照常还原）")
     file_note = ""
     snapshots = list((state or {}).get("snapshots") or [])
     if snap:
@@ -1424,6 +1449,7 @@ def _agent_turn_impl(llm: LLM, session, user_text: str, app, runner=None) -> Non
 
     log.info("任务开始: %s", user_text)
     # 回合起点：消息序号供 Esc 打断时统计保留条数；时间与 token 基线供提示行显示用时/本轮消耗
+    fallback_turn_id = uuid.uuid4().hex
     if runner is not None:
         runner.turn_start_index = len(session.messages)
         if runner.pending_failed_turn is not None and runner._continuing_pending:
@@ -1432,6 +1458,7 @@ def _agent_turn_impl(llm: LLM, session, user_text: str, app, runner=None) -> Non
             runner.active_turn_id = uuid.uuid4().hex
         tools_mod.set_background_origin(runner.active_turn_id)
         runner._esc_interrupt = False
+    session.active_turn_id = getattr(runner, "active_turn_id", None) or fallback_turn_id
     app.turn_start_time = time.monotonic()
     app.turn_user_text = user_text
     if app.token_meter is not None:

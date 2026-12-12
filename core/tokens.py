@@ -1,5 +1,7 @@
 # token 计算：优先读取API usage，否则用 tiktoken 真实分词
 import json
+from datetime import datetime
+from pathlib import Path
 from typing import Iterable, List, Optional, Tuple
 
 try:
@@ -15,6 +17,32 @@ _FALLBACK_ENCODING = "cl100k_base"
 
 # 单张图片的 token 估算；Memory 初始化/维护时按 context.image_token_estimate 同步
 IMAGE_TOKEN_ESTIMATE = 1600
+# 单段音频的 token 估算（时长未知，按常数计价；Memory 按 context.audio_token_estimate 同步）
+AUDIO_TOKEN_ESTIMATE = 3000
+
+# 缓存命中遥测：每轮 usage 追加一行 JSONL，验证缓存友好布局的真实命中率
+_TELEMETRY_PATH = Path(__file__).resolve().parent.parent / "data" / "tmp" / "cache_telemetry.jsonl"
+_TELEMETRY_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _write_cache_telemetry(model: str, usage: dict, cached: int) -> None:
+    """逐轮缓存命中落盘，离线分析布局效果；任何失败静默——遥测不得影响主链路"""
+    try:
+        _TELEMETRY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        if _TELEMETRY_PATH.exists() and _TELEMETRY_PATH.stat().st_size > _TELEMETRY_MAX_BYTES:
+            lines = _TELEMETRY_PATH.read_text(encoding="utf-8", errors="replace").splitlines()
+            _TELEMETRY_PATH.write_text("\n".join(lines[len(lines) // 2:]) + "\n", encoding="utf-8")
+        row = {
+            "ts": datetime.now().isoformat(timespec="seconds"),
+            "model": model or "",
+            "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+            "cached_tokens": int(cached or 0),
+            "completion_tokens": int(usage.get("completion_tokens") or 0),
+        }
+        with open(_TELEMETRY_PATH, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    except Exception:
+        pass
 
 
 def _encoding_for_model(model: str):
@@ -55,9 +83,11 @@ def _count_single_message(msg: dict, model: str = "") -> int:
     """单条消息 token（OpenAI 消息结构，与 count_message_tokens 同口径）"""
     content = msg.get("content") or ""
     image_count = 0
+    audio_count = 0
     if isinstance(content, list):
-        # 数组形态（多模态）：text 片段分词计价，图片块按常数计（无法按分辨率精确估算）
+        # 数组形态（多模态）：text 片段分词计价，图片/音频块按常数计（无法按分辨率/时长精确估算）
         image_count = sum(1 for p in content if isinstance(p, dict) and p.get("type") == "image_url")
+        audio_count = sum(1 for p in content if isinstance(p, dict) and p.get("type") == "input_audio")
         content = "\n".join(
             str(part.get("text") or "")
             for part in content
@@ -65,7 +95,7 @@ def _count_single_message(msg: dict, model: str = "") -> int:
         )
     elif not isinstance(content, str):
         content = str(content)
-    total = IMAGE_TOKEN_ESTIMATE * image_count  # 单图粗略计价，无法按分辨率精确估算
+    total = IMAGE_TOKEN_ESTIMATE * image_count + AUDIO_TOKEN_ESTIMATE * audio_count
     total += 4  # 每条消息开销
     total += count_tokens(str(msg.get("role") or ""), model)
     total += count_tokens(content, model)
@@ -183,6 +213,7 @@ class TokenMeter:
             if cached is None:
                 cached = usage.get("prompt_cache_hit_tokens") or 0
             self.cached_prompt_tokens += int(cached or 0)
+            _write_cache_telemetry(self.model, usage, int(cached or 0))
         except (TypeError, ValueError):
             pass
 

@@ -38,6 +38,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core import policy, proc
 from core import memory as memory_mod
+from core import parallel
 from core import prompt_loader
 from core import register
 from core import tokens as token_mod
@@ -66,6 +67,7 @@ _SUBAGENT_EXCLUDED_TOOLS = {
     "update_step_status",
     # RAG 项目级开关写插件状态文件，属主会话语义；检索/重建对子代理开放
     "set_rag",
+    "tool_search",
 }
 
 # 模式切换工具：主代理侧走回合内全局桥，子代理侧走任务线程桥（_task_scope 绑定）
@@ -899,14 +901,23 @@ def _normalize_tool_msg(call: dict, content: str) -> dict:
 
 
 def _with_images(item: dict) -> dict:
-    """执行层携带的 images（本地路径）转为数组形态 content，供子代理消息循环透传图片"""
+    """执行层携带的 images/audios（本地路径）转为数组形态 content，供子代理消息循环透传多模态"""
     imgs = item.pop("images", None)
-    if not imgs:
+    auds = item.pop("audios", None)
+    if not imgs and not auds:
         return item
-    parts, notes = memory_mod.build_image_parts(imgs)
     text = memory_mod.content_text(item.get("content"))
-    if notes:
-        text = (text.rstrip() + "\n" if text.strip() else "") + "[图片说明] " + "；".join(notes)
+    parts = []
+    if imgs:
+        img_parts, img_notes = memory_mod.build_image_parts(imgs)
+        parts.extend(img_parts)
+        if img_notes:
+            text = (text.rstrip() + "\n" if text.strip() else "") + "[图片说明] " + "；".join(img_notes)
+    if auds:
+        aud_parts, aud_notes = memory_mod.build_audio_parts(auds)
+        parts.extend(aud_parts)
+        if aud_notes:
+            text = (text.rstrip() + "\n" if text.strip() else "") + "[音频说明] " + "；".join(aud_notes)
     item["content"] = [{"type": "text", "text": text}] + parts
     return item
 
@@ -1114,8 +1125,8 @@ def _fold_old_tool_outputs(rt: dict, record: dict, messages: List[dict]) -> int:
             continue
         if str(message.get("tool_call_id") or "") in protected_ids:
             continue
-        # 带图片的结果不折叠，避免把 base64 写进外置文件和摘要
-        if memory_mod.count_image_parts(message.get("content")):
+        # 带图片/音频的结果不折叠，避免把 base64 写进外置文件和摘要
+        if memory_mod.count_media_parts(message.get("content")):
             continue
         text = memory_mod.content_text(message.get("content"))
         if len(text) <= digest_chars * 2:
@@ -1214,19 +1225,49 @@ def _run_loop(rt: dict, record: dict, messages: List[dict], tool_defs: List[dict
         _live_phase(rt, rid, f"工具调用中 · 第{rounds}轮")
         round_results = []
         processed = []
+        par_enabled, par_workers, par_tools = parallel.settings(rt.get("config"))
+        skip_until = 0
+
+        def _record_item(call: dict, item: dict) -> None:
+            if isinstance(item, dict) and call.get("description") and not item.get("description"):
+                item["description"] = str(call["description"])
+            messages.append(item)
+            round_results.append(item)
+            processed.append(call)
+            record["tools_used"] = _int(record.get("tools_used"), 0) + 1
+            failed = "×" if _failure_hint(item.get("content")) else "✓"
+            _live_tool(rt, rid, f"⚙ {call.get('name')} {failed}")
+
         try:
-            for call in norm_calls:
+            for pos, call in enumerate(norm_calls):
+                if pos < skip_until:
+                    continue
                 permission = inherited_permission(_current_mode(rt))
                 record["permission"] = permission
+                if par_enabled:
+                    group_end = parallel.take_group(
+                        norm_calls, pos,
+                        lambda c: parallel.eligible_call(
+                            c, par_tools, lambda n, a: policy.evaluate(n, a, permission),
+                            lambda n: n not in _SUBAGENT_EXCLUDED_TOOLS and register.has_tool(n),
+                        ),
+                    )
+                    if group_end - pos >= 2:
+                        group = norm_calls[pos:group_end]
+                        skip_until = group_end
+                        outcomes = parallel.run_group(
+                            group, lambda c: _execute_one(rt, c, permission), par_workers,
+                            lambda: io.cancelled() or llm.cancelled(),
+                        )
+                        for done_call, outcome in zip(group, outcomes):
+                            if outcome is None:
+                                break
+                            _record_item(done_call, outcome)
+                        if io.cancelled() or llm.cancelled():
+                            return ("interrupted", "")
+                        continue
                 item = _execute_one(rt, call, permission)
-                if isinstance(item, dict) and call.get("description") and not item.get("description"):
-                    item["description"] = str(call["description"])
-                messages.append(item)
-                round_results.append(item)
-                processed.append(call)
-                record["tools_used"] = _int(record.get("tools_used"), 0) + 1
-                failed = "×" if _failure_hint(item.get("content")) else "✓"
-                _live_tool(rt, rid, f"⚙ {call.get('name')} {failed}")
+                _record_item(call, item)
                 if io.cancelled() or llm.cancelled():
                     return ("interrupted", "")
         finally:

@@ -36,6 +36,9 @@ LLM_APPROVE = "llm_approve"
 # 路径类工具：文件系统副作用，通配放行需限定项目边界
 PATH_TOOLS = ("write", "edit_file", "delete_file")
 
+# 可并发执行的只读工具：无会话状态写入、无线程局部依赖（load_skill 依赖线程级注入过滤，不在内）
+PARALLEL_TOOLS = ("read", "search", "glob", "list_directory", "webfetch", "recall_archive")
+
 # 只读安全工具：所有访问模式自动放行（手动确认也只读放行）
 SAFE_TOOLS = {
     "read",
@@ -49,6 +52,7 @@ SAFE_TOOLS = {
     "rag_index",
     "set_rag",
     "load_skill",
+    "tool_search",
     # 计划管理四件套：仅改会话内计划/步骤状态，无文件系统与系统副作用；
     # 参数随轮次变化导致通用指纹"始终允许"失效，逐次确认纯属打扰
     "write_plan",
@@ -69,6 +73,8 @@ SAFE_TOOLS = {
     "query_subagent",
     # 申请切换模式：纯交互无副作用，实际切换仍由用户批准（模式面板裁决）
     "request_mode_switch",
+    # 压缩归档检索：只读 data/sessions 下的归档 JSON，无任何副作用
+    "recall_archive",
 }
 
 # 仅放行明确的只读参数，未识别的选项交由用户确认

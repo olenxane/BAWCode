@@ -764,10 +764,13 @@ def request_mode_switch(mode: str, reason: str = "") -> str:
     },
 )
 def read(file_path: str, offset: int = 0, limit: int = 0) -> Union[str, dict]:
-    """读取文件内容，带行号前缀供 edit_file 锚定；offset/limit 可选按行分页；图片按后缀分派回注多模态"""
+    """读取文件内容，带行号前缀供 edit_file 锚定；offset/limit 可选按行分页；图片/音频按后缀分派回注多模态"""
     path = Path(file_path)
-    if path.suffix.lower() in memory_mod.IMAGE_SUFFIXES:
+    suffix = path.suffix.lower()
+    if suffix in memory_mod.IMAGE_SUFFIXES:
         return _read_image(path)
+    if suffix in memory_mod.AUDIO_SUFFIXES:
+        return _read_audio(path)
     log.debug("读取文件: %s offset=%s limit=%s", path, offset or "-", limit or "-")
     try:
         raw = path.read_bytes()
@@ -829,6 +832,25 @@ def _read_image(path: Path) -> Union[str, dict]:
     kb = max(size // 1024, 1)
     log.info("读取图片: %s（%dKB）", path, kb)
     return {"content": f"已加载图片: {path}（{kb}KB），图片内容已随本结果提供", "images": [str(path)]}
+
+
+def _read_audio(path: Path) -> Union[str, dict]:
+    """read 的音频分支：返回 {"content", "audios"}，执行层摘出 audios 落为 API 数组形态 content"""
+    sess = _session()
+    cfg = getattr(sess, "config", None) if sess is not None else None
+    if cfg is not None and not getattr(cfg, "supports_audio", False):
+        return "当前模型不支持音频输入，音频内容无法读取"
+    if not path.is_file():
+        return f"音频不存在: {path}"
+    ctx_cfg = (getattr(cfg, "data", {}) or {}).get("context", {}) if cfg is not None else {}
+    max_mb = max(1, int(ctx_cfg.get("audio_max_mb", memory_mod._AUDIO_MAX_MB_DEFAULT) or memory_mod._AUDIO_MAX_MB_DEFAULT))
+    max_bytes = max_mb * 1024 * 1024
+    size = path.stat().st_size
+    if size > max_bytes:
+        return f"音频超过 {max_mb}MB 上限（当前 {size // 1024}KB）：请压缩或分段后重试"
+    kb = max(size // 1024, 1)
+    log.info("读取音频: %s（%dKB）", path, kb)
+    return {"content": f"已加载音频: {path}（{kb}KB），音频内容已随本结果提供", "audios": [str(path)]}
 
 
 @register.register(
@@ -1022,7 +1044,12 @@ def edit_file(file_path: str, old_str: str, new_str: str, replace_all: bool = Fa
             "各匹配处上下文：\n" + "\n".join(ctx)
         )
     count = info
-    note = _changed_note(content, new_content)
+    # 精确单/多处匹配时模型已知 new_str，成功回显只报行号与增删统计；
+    # 仅容差匹配（_REPLACE_TOL）时附带变更片段，方便核对行尾空白差异
+    if kind == _REPLACE_TOL:
+        note = _changed_note(content, new_content)
+    else:
+        note = _changed_summary(content, new_content)
     snapshot.capture_before(path, tool="edit_file")
     _written, serr = _save_editable_msg(path, new_content, is_crlf, enc, bom)
     if serr:
@@ -1065,6 +1092,7 @@ def _save_editable(path: Path, content: str, is_crlf: bool, enc: str, bom: bool 
         content = "\ufeff" + content
     encoded = content.encode(enc)
     _atomic_write_bytes(path, encoded)
+    snapshot.capture_after_write(path, encoded)
     return len(encoded)
 
 
@@ -1256,7 +1284,7 @@ def tool_failure_hint(content: str) -> bool:
 # 变更类工具的成功回显彼此高度同构（批量重构实测相邻相似度 0.85-0.92），只按整串精确
 # 判重：模糊判重会把同一轮里的连续编辑误判为空转，在编辑已落盘后终止回合
 _EXACT_DEDUP_TOOLS = {"write", "edit_file", "delete_file"}
-_SPIN_EXACT_TOOLS = {"read", "search", "glob", "list_directory", "rag_search", "read_memory", "load_skill", "webfetch"}
+_SPIN_EXACT_TOOLS = {"read", "search", "glob", "list_directory", "rag_search", "read_memory", "load_skill", "webfetch", "recall_archive"}
 
 
 class SpinGuard:
@@ -1378,6 +1406,27 @@ def _unicode_hint(old_str: str, content: str) -> Optional[str]:
         f"提示：把全角引号/破折号/不间断空格等规整为半角后，可在第 {line} 行附近匹配——"
         "请 read 核对该处的实际字符（可能是全角标点或特殊空格）后修正 old_str"
     )
+
+
+def _changed_summary(old_content: str, new_content: str) -> str:
+    """精确替换成功时的精简回显：只报变更行号区间与增删行统计，避免把 new_str 原文再复读一遍。"""
+    old_lines = old_content.splitlines()
+    new_lines = new_content.splitlines()
+    if max(len(old_lines), len(new_lines)) <= _NOTE_DIFF_MAX_LINES:
+        regions = []
+        added = removed = 0
+        matcher = difflib.SequenceMatcher(a=old_lines, b=new_lines, autojunk=False)
+        for tag, a1, a2, b1, b2 in matcher.get_opcodes():
+            if tag == "equal":
+                continue
+            added += b2 - b1
+            removed += a2 - a1
+            regions.append((b1, b2))
+        if regions:
+            spots = [f"L{a + 1}-{max(a + 1, b)}" for a, b in regions[:5]]
+            extra = f" 等共{len(regions)}处" if len(regions) > 5 else ""
+            return f"变更位置：{'、'.join(spots)}{extra}（+{added}/-{removed} 行，共 {len(new_lines)} 行）"
+    return f"共 {len(new_lines)} 行"
 
 
 def _changed_note(old_content: str, new_content: str) -> str:
@@ -1807,6 +1856,105 @@ def _load_lines(full: str) -> Optional[List[str]]:
         return text.splitlines()
     except OSError:
         return None
+
+
+@register.register(
+    name="recall_archive",
+    description=(
+        "Search the compressed-history archives of the current session. "
+        "When context compression occurs, the original messages are archived "
+        "to disk before being replaced by summaries; use this tool with a "
+        "keyword regex to recover details lost to compression, then read the "
+        "archive file directly if you need the full passage"
+    ),
+    usage="recall_archive <pattern> [max_matches] [context_chars]",
+    schema={
+        "type": "object",
+        "properties": {
+            "pattern": {
+                "type": "string",
+                "description": "Regex pattern (Python re syntax) to search archived messages",
+            },
+            "max_matches": {
+                "type": "integer",
+                "description": "Max total matches to return, default 8",
+            },
+            "context_chars": {
+                "type": "integer",
+                "description": "Characters of surrounding context per match, default 120",
+            },
+        },
+        "required": ["pattern"],
+    },
+)
+def recall_archive(pattern: str, max_matches: int = 8, context_chars: int = 120) -> str:
+    """压缩归档检索：扫描当前会话 precompact 归档 JSON，按正则命中消息正文返回片段"""
+    try:
+        rx = re.compile(pattern, re.IGNORECASE)
+    except re.error as e:
+        return f"正则表达式无效: {e}"
+    session = memory_mod.get_session()
+    if session is None:
+        return "无活动会话，无法检索归档"
+    directory = getattr(session, "sessions_dir", None)
+    if directory is None:
+        return "会话存储目录未知，无法检索归档"
+    session_id = getattr(session, "session_id", "") or ""
+    try:
+        archives = sorted(
+            (p for p in Path(directory).glob(f"{session_id}-precompact-*.json") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+        )
+    except OSError:
+        archives = []
+    if not archives:
+        return "当前会话没有压缩归档（历史尚未被压缩，或被压缩段不在本会话）"
+    max_matches = max(1, int(max_matches or 8))
+    context_chars = max(40, int(context_chars or 120))
+    matches = []
+    for archive_no, path in enumerate(archives, 1):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        messages = data.get("messages")
+        if not isinstance(messages, list):
+            continue
+        for msg_index, message in enumerate(messages):
+            if not isinstance(message, dict):
+                continue
+            text = memory_mod.content_text(message.get("content") or "")
+            if not text:
+                continue
+            for hit in rx.finditer(text):
+                start = max(0, hit.start() - context_chars)
+                end = min(len(text), hit.end() + context_chars)
+                snippet = " ".join(text[start:end].split())
+                if start > 0:
+                    snippet = "…" + snippet
+                if end < len(text):
+                    snippet += "…"
+                matches.append((archive_no, path, msg_index, message.get("role") or "?", snippet))
+                if len(matches) >= max_matches:
+                    break
+            if len(matches) >= max_matches:
+                break
+        if len(matches) >= max_matches:
+            break
+    if not matches:
+        return f"在 {len(archives)} 份压缩归档中未找到匹配: {pattern}"
+    parts = [f"压缩归档命中 {len(matches)} 处（{len(archives)} 份归档，按时间先后编号）:"]
+    last_key = None
+    for archive_no, path, msg_index, role, snippet in matches:
+        if (archive_no, path) != last_key:
+            parts.append(f"--- [归档{archive_no}] {path} ---")
+            last_key = (archive_no, path)
+        parts.append(f"  [第{msg_index + 1}条 {role}] {snippet}")
+    parts.append(
+        "（精读：归档是 JSON（messages 数组），用 read 工具打开对应归档文件查看完整上下文；"
+        "命中片段可能因压缩摘要概括而不完整）"
+    )
+    return "\n".join(parts)
 
 
 @register.register(
@@ -2738,3 +2886,36 @@ def load_skill(skill: str) -> str:
         lines = "\n".join(f"- {p}" for p in extras)
         parts.append(f"\n[配套资源（按需用 read 工具查看；脚本经 run_command 执行）]\n{lines}")
     return "\n".join(parts)
+
+
+@register.register(
+    name="tool_search",
+    description=(
+        "Search tools whose definitions are not loaded by default (rarely used built-ins and MCP tools) "
+        "and activate the matches so they can be called from the next turn on. Pass keywords, or "
+        "'select:name1,name2' to activate exact tools; an empty query lists every deferred tool"
+    ),
+    usage="tool_search [query] [max_results]",
+    schema={
+        "type": "object",
+        "properties": {
+            "query": {
+                "type": "string",
+                "description": "Keywords describing the capability needed, or 'select:name1,name2'; empty lists all deferred tools",
+            },
+            "max_results": {
+                "type": "integer",
+                "description": "Max number of tools to activate for a keyword query (default 5)",
+            },
+        },
+        "required": [],
+    },
+)
+def tool_search(query: str = "", max_results: int = 0) -> str:
+    """延迟工具检索与激活：写入当前回合绑定的激活集合，下一轮请求的工具清单即包含命中项"""
+    from core import toolsearch
+
+    activated, config = toolsearch.current_scope()
+    if activated is None:
+        return "当前运行环境不支持工具检索"
+    return toolsearch.search(query, config, activated, int(max_results or 0) or None)

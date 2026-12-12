@@ -435,6 +435,23 @@ def capture_before(path: Path, tool: str = "") -> None:
         turn["files"][key] = rec
 
 
+def capture_after_write(path: Path, data: bytes) -> None:
+    """写入工具落盘成功后调用：焊入本次写入字节的精确哈希。
+
+    用户常在回合进行中手动编辑同一文件。end_turn 若按当时的磁盘字节记 md5_after，
+    会把用户的手改版本当成回合产物，/undo 校验通过即静默覆盖用户改动。
+    以写入时点的字节哈希为准：磁盘后续偏离即视为事后修改，门禁自然跳过还原。"""
+    turn = _turn()
+    if turn is None or not turn["cfg"]["enabled"]:
+        return
+    key = _key(path)
+    with _LOCK:
+        rec = turn["files"].get(key)
+        if rec is None:
+            return
+        rec["tool_write_md5"] = hashlib.md5(data).hexdigest() if data is not None else ""
+
+
 @contextmanager
 def bind_context(config, project_id: str, session_id: str, task_id: str = ""):
     """在工具线程绑定回合快照上下文；子代理任务用独立序列避免混入主回合 /undo。"""
@@ -477,7 +494,13 @@ def end_turn() -> Optional[dict]:
         }
         if rec["bytes"] is not None:
             entry["blob"] = f"{i:03d}.bin"
-        if path.exists():
+        # md5_after 优先取写入工具落盘时点的字节哈希：用户在回合内手动续改时
+        # 磁盘已偏离工具版本，undo 门禁因哈希不符而跳过还原，用户手改不被覆盖；
+        # 无写入捕获（纯删除/留底）回落磁盘现状哈希
+        write_md5 = str(rec.get("tool_write_md5") or "")
+        if write_md5:
+            entry["md5_after"] = write_md5
+        elif path.exists():
             entry["md5_after"] = _file_md5(path) or ""
             try:
                 entry["size_after"] = path.stat().st_size
@@ -891,6 +914,43 @@ def _restore_entries(
     return restored, deleted, skipped
 
 
+def turns_from_ids(config, project_id: str, session_id: str, turn_ids) -> List[dict]:
+    """turn_id 命中给定集合的已落盘回合（seq 降序）。
+
+    树回退的联动锚定：压缩原位替换消息后位置序号漂移，msg_index 阈值匹配会
+    误伤不相关回合；快照落盘时焊入的 turn_id 不可变，按集合精确匹配。"""
+    wanted = {str(t) for t in (turn_ids or []) if t}
+    if not wanted:
+        return []
+    cfg = snapshot_cfg(config)
+    base = _snapshots_dir(cfg, project_id, session_id)
+    out: List[dict] = []
+    if not base.is_dir():
+        return out
+    for child in base.iterdir():
+        index_path = child / "index.json"
+        if not (child.is_dir() and child.name.isdigit() and index_path.exists()):
+            continue
+        try:
+            index = json.loads(index_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        if str(index.get("turn_id") or "") in wanted:
+            out.append(
+                {
+                    "seq": int(child.name),
+                    "dir": str(child),
+                    "time": str(index.get("time") or ""),
+                    "task": str(index.get("task") or ""),
+                    "turn_id": str(index.get("turn_id") or ""),
+                    "msg_index": _int(index.get("msg_index"), -1),
+                    "files": len(index.get("files") or []),
+                }
+            )
+    out.sort(key=lambda t: t["seq"], reverse=True)
+    return out
+
+
 def turns_from_msg_index(config, project_id: str, session_id: str, threshold: int) -> List[dict]:
     """msg_index ≥ threshold 的已落盘回合（seq 降序）：树模式 Ctrl+Z 用它定位
     "被移除回合"对应的文件快照（msg_index=回合用户消息的绝对序号）"""
@@ -968,6 +1028,14 @@ def move_to_trash(path: Path) -> Path:
         dest = base / f"{stamp}_{i}_{path.name}"
         i += 1
     shutil.move(str(path), str(dest))
+    # 同回合先写后删：写入时点哈希已不代表落点状态，清除避免 undo 误判
+    turn = _turn()
+    if turn is not None:
+        key = _key(path)
+        with _LOCK:
+            rec = turn["files"].get(key)
+            if rec is not None:
+                rec.pop("tool_write_md5", None)
     return dest
 
 

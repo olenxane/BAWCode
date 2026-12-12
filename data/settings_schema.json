@@ -126,7 +126,7 @@
       "min": 0.05,
       "max": 1.0,
       "label": "压缩阈值",
-      "default": 0.8
+      "default": 0.85
     },
     {
       "key": "compress_keep_recent_tokens",
@@ -152,7 +152,7 @@
       "max": 0.95,
       "label": "L1清理水位",
       "hint": "占输入预算比例 · 越线批量剥离最老未保护工具结果",
-      "default": 0.7
+      "default": 0.55
     },
     {
       "key": "compress_partial_ratio",
@@ -162,7 +162,7 @@
       "max": 0.98,
       "label": "L2部分压缩水位",
       "hint": "占输入预算比例 · 越线将最老一半轮次增量压缩为追加摘要",
-      "default": 0.85
+      "default": 0.7
     },
     {
       "key": "compress_partial_oldest_fraction",
@@ -231,6 +231,15 @@
       "label": "读图缩放长边px",
       "hint": "0=不缩放 · 读图前等比缩到该长边（需 Pillow）",
       "default": 1568
+    },
+    {
+      "key": "audio_max_mb",
+      "path": "context.audio_max_mb",
+      "type": "int",
+      "min": 1,
+      "label": "音频单文件上限MB",
+      "hint": "read 工具读取音频的默认单文件大小上限（MB）",
+      "default": 12
     },
     {
       "key": "strip_call_args_min_chars",
@@ -314,6 +323,22 @@
       "type": "bool",
       "label": "询问自动超时",
       "hint": "←→ 开/关 · 开启后询问框 5 分钟未选择自动跳过",
+      "default": true
+    },
+    {
+      "key": "deferred_loading",
+      "path": "tools.deferred_loading",
+      "type": "bool",
+      "label": "工具分级加载",
+      "hint": "←→ 开/关 · 开启后低频内置工具与 MCP 工具的定义不随请求携带，模型经 tool_search 按需激活；关闭则全部工具常驻",
+      "default": true
+    },
+    {
+      "key": "parallel_tools",
+      "path": "tools.parallel",
+      "type": "bool",
+      "label": "只读工具并行",
+      "hint": "←→ 开/关 · 开启后同一轮内连续的只读调用（read/search/glob 等）并发执行",
       "default": true
     },
     {
