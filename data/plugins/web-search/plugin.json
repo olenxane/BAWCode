@@ -2,12 +2,15 @@
   "sdk_version": 1,
   "id": "web-search",
   "name": "网络搜索",
-  "version": "0.3.0",
-  "description": "必应网络/图片搜索工具：web_search 关键词搜索返回结构化网页结果；image_search 必应图片搜索返回原图/来源页，可选原图落盘供 read 多模态查看；持久化 session 跨调用复用 cookies，规避反爬降权",
+  "version": "0.4.0",
+  "description": "网络/图片搜索工具：web_search 支持必应爬取与 Anysearch API 双引擎（auto 模式失败静默回落）；image_search 必应图片搜索可选原图落盘；web_extract 经 Anysearch 提取网页 Markdown 正文（需 api key）",
   "author": "BAWCode",
   "entry": "main.py",
   "config": [
     { "key": "max_results", "type": "int", "default": 10, "min": 1, "max": 30, "label": "结果条数上限", "hint": "单次搜索返回的最大结果数" },
-    { "key": "base_url", "type": "str", "default": "https://www.bing.com", "label": "必应地址", "hint": "被风控时可换成 https://cn.bing.com" }
+    { "key": "base_url", "type": "str", "default": "https://www.bing.com", "label": "必应地址", "hint": "被风控时可换成 https://cn.bing.com" },
+    { "key": "engine", "type": "list", "options": ["bing", "anysearch", "auto"], "default": "bing", "label": "搜索引擎", "hint": "bing=必应网页爬取；anysearch=Anysearch API（需 apikey，更稳定）；auto=优先 anysearch，未配置 key 或调用失败时回落 bing" },
+    { "key": "anysearch_api_key", "type": "str", "default": "", "label": "Anysearch API Key", "hint": "在 anysearch.com 申请；留空则 anysearch 引擎不可用" },
+    { "key": "anysearch_endpoint", "type": "str", "default": "https://api.anysearch.com/mcp", "label": "Anysearch 端点", "hint": "一般无需修改" }
   ]
 }
