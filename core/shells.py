@@ -6,7 +6,7 @@ import subprocess
 import sys
 import threading
 from pathlib import Path
-from typing import Optional, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 from core.log import get_logger
 
@@ -333,6 +333,220 @@ def extract_embedded_powershell(command: str) -> Optional[str]:
         return None
     inner = _unescape_argv(inner)
     return inner if inner.strip() else None
+
+
+def _exe_name(token: str) -> str:
+    name = str(token or "").strip().strip('"').replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _split_shell_segments(command: str, name: str) -> List[str]:
+    """按外层执行器的引号/转义规则切分命令段；无法确认时返回整串"""
+    text = str(command or "")
+    segs: List[str] = []
+    cur: List[str] = []
+    in_dq = False
+    in_sq = False
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if name == GIT_BASH and ch == "\\" and not in_sq and i + 1 < len(text):
+            cur.extend((ch, text[i + 1]))
+            i += 2
+            continue
+        if name == CMD and ch == "^" and i + 1 < len(text):
+            cur.extend((ch, text[i + 1]))
+            i += 2
+            continue
+        if name == POWERSHELL and ch == "`" and in_dq and i + 1 < len(text):
+            cur.extend((ch, text[i + 1]))
+            i += 2
+            continue
+        if name in (GIT_BASH, POWERSHELL) and ch == "'" and not in_dq:
+            in_sq = not in_sq
+            cur.append(ch)
+        elif ch == '"':
+            in_dq = not in_dq
+            cur.append(ch)
+        elif in_dq or in_sq:
+            cur.append(ch)
+        elif ch in "|;&\n":
+            segs.append("".join(cur))
+            cur = []
+        else:
+            cur.append(ch)
+        i += 1
+    segs.append("".join(cur))
+    return [seg.strip() for seg in segs if seg.strip()]
+
+
+def _tokens_with_quote_spans(segment: str) -> List[Dict[str, object]]:
+    """按空白粗分词并保留引号边界；只服务解释器参数结构识别"""
+    tokens: List[Dict[str, object]] = []
+    i = 0
+    total = len(segment)
+    while i < total:
+        while i < total and segment[i].isspace():
+            i += 1
+        if i >= total:
+            break
+        start = i
+        quote = ""
+        chars: List[str] = []
+        while i < total:
+            ch = segment[i]
+            if ch.isspace() and not quote:
+                break
+            if ch in "\"'":
+                if not quote:
+                    quote = ch
+                    i += 1
+                    continue
+                if ch == quote:
+                    quote = ""
+                    i += 1
+                    continue
+            chars.append(ch)
+            i += 1
+        raw = segment[start:i].strip()
+        value = "".join(chars)
+        tokens.append({"raw": raw, "value": value, "quoted": quote, "double_quoted": '"' in raw})
+    return tokens
+
+
+def parse_powershell_invocation(segment: str) -> Optional[Dict[str, object]]:
+    """解析行首 powershell/pwsh 调用结构；不是 PowerShell 启动段返回 None"""
+    text = str(segment or "").strip()
+    match = _PS_EXE_RE.match(text)
+    if match is None:
+        return None
+    tokens = _tokens_with_quote_spans(text[match.end():].strip())
+    mode = "interactive"
+    inner = ""
+    quoted = "none"
+    encoded = False
+    index = 0
+    while index < len(tokens):
+        raw = str(tokens[index]["raw"])
+        low = raw.lower().lstrip("-")
+        if low[:1] == "c" and "command".startswith(low):
+            if index + 1 < len(tokens):
+                inner = str(tokens[index + 1]["value"])
+                quoted = "double" if tokens[index + 1]["double_quoted"] else "none"
+                mode = "inline_command"
+            index += 1
+            break
+        if low in ("file", "f"):
+            mode = "script_file"
+            index += 1
+            break
+        if low in ("encodedcommand", "enc", "ec"):
+            encoded = True
+            mode = "encoded_command"
+            index += 1
+            break
+        if low in _PS_FLAGLESS:
+            index += 1
+            continue
+        if low in _PS_FLAG_VALUE:
+            index += 2
+            continue
+        index += 1
+    return {
+        "program": "powershell",
+        "inner_shell": POWERSHELL,
+        "mode": mode,
+        "inner": inner,
+        "quoted": quoted,
+        "encoded": encoded,
+        "has_dollar": "$" in inner,
+        "has_cmd_expansion": bool(re.search(r"%[A-Za-z0-9_]+%", inner)),
+        "has_chain": any(mark in inner for mark in (";", "|", "&&", "||")),
+    }
+
+
+def nested_invocations(command: str, shell: str = "") -> List[Dict[str, object]]:
+    """识别命令中启动嵌套解释器的结构，返回通用事实，不做具体命令内容判定"""
+    outer = resolve_name(shell)
+    found: List[Dict[str, object]] = []
+    for segment in _split_shell_segments(str(command or ""), outer):
+        tokens = _tokens_with_quote_spans(segment)
+        if not tokens:
+            continue
+        program = _exe_name(str(tokens[0]["value"]))
+        info: Optional[Dict[str, object]] = None
+        if program in ("powershell", "pwsh"):
+            info = parse_powershell_invocation(segment)
+        elif program == "cmd":
+            values = [str(t["value"]).lower() for t in tokens]
+            for index, value in enumerate(values[1:], 1):
+                if value in ("/c", "/k", "/r"):
+                    inner = " ".join(str(t["value"]) for t in tokens[index + 1:])
+                    info = {
+                        "program": program,
+                        "inner_shell": CMD,
+                        "mode": "inline_command",
+                        "inner": inner,
+                        "quoted": "double" if index + 1 < len(tokens) and tokens[index + 1]["double_quoted"] else "none",
+                        "encoded": False,
+                        "has_dollar": "$" in inner,
+                        "has_cmd_expansion": bool(re.search(r"%[A-Za-z0-9_]+%", inner)),
+                        "has_chain": any(mark in inner for mark in (";", "|", "&&", "||")),
+                    }
+                    break
+        elif program in ("bash", "sh", "zsh", "wsl"):
+            values = [str(t["value"]).lower() for t in tokens]
+            for index, value in enumerate(values[1:], 1):
+                if value == "-c" and index + 1 < len(tokens):
+                    inner = str(tokens[index + 1]["value"])
+                    info = {
+                        "program": program,
+                        "inner_shell": GIT_BASH,
+                        "mode": "inline_command",
+                        "inner": inner,
+                        "quoted": "double" if tokens[index + 1]["double_quoted"] else "single" if "'" in str(tokens[index + 1]["raw"]) else "none",
+                        "encoded": False,
+                        "has_dollar": "$" in inner,
+                        "has_cmd_expansion": bool(re.search(r"%[A-Za-z0-9_]+%", inner)),
+                        "has_chain": any(mark in inner for mark in (";", "|", "&&", "||")),
+                    }
+                    break
+        if info is None:
+            continue
+        info["outer_shell"] = outer
+        info["segment"] = segment
+        risks: List[str] = []
+        if info["mode"] == "inline_command":
+            risks.append("inline_code")
+        if info["outer_shell"] == info["inner_shell"]:
+            risks.append("same_shell_nested")
+        if info["quoted"] == "double":
+            risks.append("double_quoted_inline")
+        if info["outer_shell"] == POWERSHELL and info["has_dollar"] and info["quoted"] == "double":
+            risks.append("outer_expansion")
+        if info["outer_shell"] == CMD and info["has_cmd_expansion"]:
+            risks.append("outer_expansion")
+        if info["has_chain"]:
+            risks.append("command_chain")
+        if info["encoded"]:
+            risks.append("encoded_command")
+        info["risks"] = risks
+        found.append(info)
+    return found
+
+
+def nested_execution_issue(command: str, shell: str = "") -> str:
+    """识别会因外层展开导致语义失真的嵌套结构，返回可操作提示；无问题返回空串"""
+    for info in nested_invocations(command, shell):
+        risks = set(info.get("risks") or [])
+        if {"same_shell_nested", "inline_code", "double_quoted_inline", "outer_expansion"} <= risks:
+            shown = label(str(info.get("inner_shell") or ""))
+            return (
+                "命令未执行：检测到同一解释器的双引号内联嵌套调用，外层会先展开变量，内层脚本语义可能失真。\n"
+                f"请直接使用 shell=\"{info.get('inner_shell')}\" 执行 {shown} 脚本，"
+                "或先把脚本写入临时文件后用 -File 运行；不要在当前执行器内再包一层 powershell -Command。"
+            )
+    return ""
 
 
 # 语法预检脚本：只解析不执行。内嵌脚本经 -EncodedCommand 传递，命令经环境变量送入，

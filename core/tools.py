@@ -306,6 +306,10 @@ def execute_command(
     if issue:
         log.warn("命令语法与执行器 %s 不匹配，已拦下: %s", shell_name, command)
         return f"{fallback_notice}\n{issue}".strip() if fallback_notice else issue
+    nested_issue = "" if routed else shells.nested_execution_issue(command, shell_name)
+    if nested_issue:
+        log.warn("命令嵌套解释器结构存在外层展开风险，已拦下: %s", command)
+        return f"{fallback_notice}\n{nested_issue}".strip() if fallback_notice else nested_issue
     trash_result = _trash_delete_command(command, cwd, shell=shell_name)
     if trash_result is not None:
         return f"{fallback_notice}\n{trash_result}".strip() if fallback_notice else trash_result
