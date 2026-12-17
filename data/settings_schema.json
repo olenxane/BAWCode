@@ -379,6 +379,44 @@
       "options": "@models",
       "label": "全局默认模型",
       "hint": "←→ 主对话与压缩摘要使用"
+    },
+    {
+      "key": "bee_max_agents",
+      "path": "bee.max_agents",
+      "type": "int",
+      "min": 1,
+      "max": 128,
+      "label": "协作智能体数量上限",
+      "hint": "人多势众模式：同层智能体总数上限",
+      "default": 32
+    },
+    {
+      "key": "bee_max_concurrent",
+      "path": "bee.max_concurrent",
+      "type": "int",
+      "min": 1,
+      "max": 32,
+      "label": "协作并发上限",
+      "hint": "同时运行的协作智能体线程上限（与子代理并发闸独立）",
+      "default": 8
+    },
+    {
+      "key": "bee_correction_cap",
+      "path": "bee.correction_rounds_cap",
+      "type": "int",
+      "min": 1,
+      "label": "协作修正轮次上限",
+      "hint": "累计返工轮次达到上限后 A 必须停止重试并宣判/上报",
+      "default": 512
+    },
+    {
+      "key": "bee_report_timeout",
+      "path": "bee.report_timeout",
+      "type": "int",
+      "min": 0,
+      "label": "协作上报超时秒",
+      "hint": "上报用户裁决的等待秒数，超时转交 A 代裁（0=不自动超时，慎用）",
+      "default": 300
     }
   ],
   "shortcuts": [

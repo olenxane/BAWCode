@@ -714,6 +714,14 @@ _NODE_EXCLUDED_TOOLS = {
     "cancel_subagent",
     "workflow",
     "set_rag",
+    # 协作模式工具属 A/协作智能体编排面，节点调用只会报"未激活"
+    "bee_dispatch",
+    "bee_message",
+    "bee_post",
+    "bee_report_user",
+    "bee_rule",
+    "bee_query",
+    "bee_finish",
 }
 
 # turn.captured 键：各 Agent 节点最终输出（交接用）与完整轨迹（记录/回看用）

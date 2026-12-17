@@ -68,6 +68,14 @@ _SUBAGENT_EXCLUDED_TOOLS = {
     # RAG 项目级开关写插件状态文件，属主会话语义；检索/重建对子代理开放
     "set_rag",
     "tool_search",
+    # 协作模式工具属 A/协作智能体编排面：普通子代理调用只会报"未激活"，占位稀释注意力
+    "bee_dispatch",
+    "bee_message",
+    "bee_post",
+    "bee_report_user",
+    "bee_rule",
+    "bee_query",
+    "bee_finish",
 }
 
 # 模式切换工具：主代理侧走回合内全局桥，子代理侧走任务线程桥（_task_scope 绑定）
@@ -999,7 +1007,9 @@ def _execute_one(rt: dict, call: dict, permission: str) -> dict:
 
     if name == _ELEVATION_TOOL:
         return _handle_elevation(rt, call)
-    if name in _SUBAGENT_EXCLUDED_TOOLS:
+    # 协作智能体（bee）复用本执行器但不受子代理排除面约束：bee 工具是它们的编排通道，
+    # 其工具面由 core/bee._tool_filter_for 在派发时收口
+    if name in _SUBAGENT_EXCLUDED_TOOLS and not rt.get("bee_state"):
         return _normalize_tool_msg(call, "该工具不对此子代理开放")
     if not register.has_tool(name):
         return _normalize_tool_msg(call, f"工具不存在: {name}")
