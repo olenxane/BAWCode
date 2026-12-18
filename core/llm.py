@@ -17,6 +17,13 @@ except ImportError:
     openai = None
     HAS_OPENAI = False
 
+try:
+    import httpx
+    HAS_HTTPX = True
+except ImportError:
+    httpx = None
+    HAS_HTTPX = False
+
 from core import hooks
 from core import policy
 from core import proc
@@ -481,7 +488,24 @@ class LLM:
             try:
                 # max_retries=0：重试统一由外层 retry_times 控制（避免 SDK 默认 2 次叠加成 12 次最坏重试）；
                 # timeout 是单次请求整体超时（含流式迭代）
-                self.client = openai.OpenAI(api_key=key, base_url=base, max_retries=0, timeout=timeout)  # type: ignore[union-attr]
+                kwargs = {"api_key": key, "base_url": base, "max_retries": 0, "timeout": timeout}
+                # 中转站/网关常在空闲 30-60s 后静默掐断 keep-alive 连接（不发 close_notify），
+                # httpx 连接池默认永久保留空闲连接，复用僵尸连接时请求写入已关闭 socket，
+                # 表现为 Connection error 且请求从未到达服务端。客户端先于服务端淘汰空闲连接即可免疫。
+                try:
+                    expiry = float(((self.config.data or {}).get("llm") or {}).get("keepalive_expiry", 25))
+                except (TypeError, ValueError):
+                    expiry = 25.0
+                if HAS_HTTPX and expiry > 0:
+                    kwargs["http_client"] = httpx.Client(
+                        limits=httpx.Limits(
+                            max_connections=100,
+                            max_keepalive_connections=20,
+                            keepalive_expiry=expiry,
+                        ),
+                        timeout=timeout,
+                    )
+                self.client = openai.OpenAI(**kwargs)  # type: ignore[union-attr]
                 self._client_provider_id = pid
                 log.debug("OpenAI 客户端已构建 provider=%s base=%s", pid, base)
             except Exception as e:
@@ -1138,11 +1162,16 @@ class LLM:
         error_text = f"LLM 调用失败: {last_error}"
         if last_error is not None and _is_payload_too_large(last_error):
             error_text += "请求体超网关体积上限"
+        # 错误性质分类透出：transient=网络瞬态（自动重试预算耗尽），fatal=确定性错误；
+        # 供无用户交互的后台调用方（bee 协作智能体/子代理）决定是否值得长等待重发。
+        # error_fatal 仅在 _is_retryable_error 为 False 时置位，故二者互补
+        error_kind = "fatal" if error_fatal else "transient"
         return {
             "content": "",
             "tool_calls": [],
             "error": error_text,
             "error_fatal": error_fatal,
+            "error_kind": error_kind,
         }
 
     def _normalize(self, data: Any, keep_reasoning: bool = False) -> dict:
@@ -1161,6 +1190,7 @@ class LLM:
                 "raw": data.get("raw", data),
                 "error": data.get("error"),
                 "error_fatal": bool(data.get("error_fatal")),
+                "error_kind": str(data.get("error_kind") or ""),
                 "finish_reason": data.get("finish_reason") or "tool_calls",
             }
         if isinstance(data, dict) and data.get("error") and "choices" not in data:
@@ -1170,6 +1200,7 @@ class LLM:
                 "raw": data,
                 "error": data.get("error"),
                 "error_fatal": bool(data.get("error_fatal")),
+                "error_kind": str(data.get("error_kind") or ""),
             }
         choices = data.get("choices") if isinstance(data, dict) else None
         if not choices:
