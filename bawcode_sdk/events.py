@@ -35,6 +35,7 @@ USER_MESSAGE_SUPPLEMENT = "user_message_supplement"
 MESSAGE_ADDED = "message_added"
 UI_TREE_NODES = "ui_tree_nodes"
 UI_BOTTOM_ROWS = "ui_bottom_rows"
+UI_HOTKEY = "ui_hotkey"
 
 EVENTS = {
     # ---- 用户参与型能力（external_apis 同名映射；call 变换链）----
@@ -63,6 +64,7 @@ EVENTS = {
     "message_added": {"kind": "collect", "desc": "会话消息新增通知 {role, content, type, ...extra}（collect，content 可能为多模态数组；处理函数内禁止再写会话消息，否则递归）"},
     "ui_tree_nodes": {"kind": "collect", "desc": "每帧提供插件主窗口会话树根节点（collect）"},
     "ui_bottom_rows": {"kind": "collect", "desc": "每帧提供主窗口统计状态栏下方的 ANSI 文本行（collect）"},
+    "ui_hotkey": {"kind": "collect", "desc": "输入上下文未绑定 hotkey 事件分发 {key, kind, value}（collect，任一非 None 返回值视为已消费，终止宿主后续处理）"},
 }
 
 

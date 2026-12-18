@@ -329,6 +329,33 @@ class PluginContext:
             return {"ok": False, "message": "回合进行中：请先停止后再操作"}
         return result
 
+    def insert_to_input(self, text: str) -> bool:
+        """把文本插入主输入框当前光标位置，并刷新 UI。
+
+        返回是否成功。失败常见原因：宿主 UI 未就绪（无头/测试桩）、
+        输入框被弹窗接管（confirm/ask/choose/line）。"""
+        text = str(text or "")
+        if not text:
+            return False
+        app = self.runtime.get("app")
+        if app is None:
+            return False
+        # 输入框被弹窗接管期间不写入：避免污染弹窗内嵌输入
+        if getattr(app, "_dialog_active", False):
+            return False
+        insert = getattr(app, "_buf_insert", None)
+        if not callable(insert):
+            return False
+        try:
+            insert(text)
+            render = getattr(app, "render", None)
+            if callable(render):
+                render()
+            return True
+        except Exception as exc:
+            self.log.warn("insert_to_input 失败: %r", exc)
+            return False
+
     def notify(self, text: str) -> None:
         """用户可见通知：写入会话系统消息（对话树可见，同命令反馈 _echo 的呈现），
         并刷新 UI 消息缓存（只改不渲染，帧循环统一上屏——agent 线程同款约定）"""

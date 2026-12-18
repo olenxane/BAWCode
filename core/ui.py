@@ -1084,6 +1084,22 @@ class TuiApp(SettingsPanelMixin, RenderMixin):
                 return self._submit_line()
 
         act = self.keymap.resolve(ctx, kind, value)
+        # 未绑定 hotkey 先发给插件（ui_hotkey 事件）：任一非 None 返回视为已消费；
+        # 仅输入上下文分发，避免在树/设置/弹窗内抢占宿主语义
+        if (
+            act == Action.IGNORE
+            and kind == "hotkey"
+            and self.focus == "input"
+            and not self._dialog_active
+            and not (self.confirm_mode or self.ask_mode or self.sessions_mode)
+        ):
+            consumed = hooks_mod.collect_hook("ui_hotkey", {
+                "key": str(value or "").lower(),
+                "kind": kind,
+                "value": value,
+            })
+            if any(x is not None for x in consumed):
+                return None
         # 未绑定的 Alt+字母按普通字符输入：沿用旧版忽略 Alt 前缀的输入手感
         if act == Action.IGNORE and kind == "hotkey" and self.focus == "input":
             from core import keyinput as keyinput_mod
