@@ -27,11 +27,21 @@
 所有端点由链接密钥或登录 cookie 之一放行（hmac.compare_digest），页面本身静态放行；
 密码连续错误 LOGIN_MAX_FAILS 次后短暂锁定。
 
+多实例协调（multi_instance，默认开启）：同一台电脑上的全部 BAWCode 实例共用一个入口。
+首个实例拉起独立进程 hub.py 作协调中心（监听 port/bind），各实例改在回环地址动态端口
+服务并向协调中心注册、心跳；协调中心聚合各实例事件、转发 /api/i/<id>/... 请求，
+在线实例全部退出后自退出。统一密钥由全部实例共用（协调中心首次启动继承拉起方密钥，
+之后各实例向其看齐）。协调中心对实例的访问与心跳不计入浏览器在线：是否有真实浏览器
+由协调中心经 /internal/presence 回推。multi_instance=false 时回到单实例直连。
+
 私有配置（config.plugins_config["remote-control"]，均可缺省）：
   {"enabled": true, "port": 8399, "bind": "0.0.0.0",
    "remote_confirm": true, "confirm_timeout": 90, "max_history": 80,
-   "login_password": ""}
-  （remote_confirm / confirm_timeout 同时管辖工具确认与 ask_user 询问的远程代答）
+   "login_password": "", "multi_instance": true, "instance_name": "",
+   "hub_dir": "", "hub_idle_timeout": 60}
+  （remote_confirm / confirm_timeout 同时管辖工具确认与 ask_user 询问的远程代答；
+   hub_dir 为协调中心状态目录，默认 ~/.bawcode/remote-hub，环境变量
+   BAWCODE_REMOTE_HUB_DIR 可覆盖；instance_name 留空取工作目录名）
 
 依赖的宿主扩展（若宿主较旧则相应能力降级，插件仍可装载）：
   hooks 事件 ui_request（询问面板代答）/ stream_delta / turn_status（collect）；
@@ -46,7 +56,9 @@ import functools
 import hashlib
 import hmac
 import html
+import importlib.util
 import json
+import os
 import queue
 import re
 import secrets
@@ -60,6 +72,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, List, Optional, Tuple
 from urllib.parse import urlparse, parse_qs
+
+try:
+    from . import hub as hubmod
+except ImportError:  # 入口被当独立文件加载（无包上下文）时按路径装载同目录模块
+    _hub_spec = importlib.util.spec_from_file_location(
+        "bawcode_remote_hub", str(Path(__file__).resolve().with_name("hub.py")))
+    if _hub_spec is None or _hub_spec.loader is None:
+        raise
+    hubmod = importlib.util.module_from_spec(_hub_spec)
+    sys.modules[_hub_spec.name] = hubmod
+    _hub_spec.loader.exec_module(hubmod)
 
 try:  # 语法高亮 / diff：与 TUI（core/render.py）同源 pygments，缺失时降级为纯文本
     from pygments import highlight as _pyg_highlight
@@ -78,6 +101,8 @@ LOGIN_MAX_FAILS = 5          # 连续密码错误次数上限，达到即短暂�
 LOGIN_BLOCK_SECONDS = 60     # 触发上限后的锁定时长（秒）
 SSE_HEARTBEAT = 10  # 秒；顺带用于探测死连接与退出检查
 CLIENT_TTL = 60  # 秒；窗口内有鉴权请求即视为浏览器在线（刷新/休眠会断 SSE，页面轮询仍在）
+HUB_HEARTBEAT = 5  # 秒；向协调中心心跳并回读浏览器在线情况
+HUB_PRESENCE_TTL = 30  # 秒；协调中心的在线回推超过此时长未刷新即视为无浏览器（协调中心失联时交回终端）
 _SECRET_KEY_RE = re.compile(r"(?i)(api_key|password|secret|(?:^|_)token$)")
 
 
@@ -363,6 +388,15 @@ class _State:
         self.shutdown_flag = threading.Event()
         self.httpd: Optional[ThreadingHTTPServer] = None
         self.thread: Optional[threading.Thread] = None
+        self.hub_clients = set()
+        self.hub: Optional[dict] = None
+        self.hub_online = False
+        self.hub_viewers = 0
+        self.hub_browsers = 0
+        self.hub_presence_at = 0.0
+        self.hb_stop = threading.Event()
+        self.hb_thread: Optional[threading.Thread] = None
+        self.instance_id = f"p{os.getpid()}"
 
 
 def setup(ctx: PluginContext):
@@ -375,16 +409,23 @@ def setup(ctx: PluginContext):
     confirm_timeout = float(ctx.settings.get("confirm_timeout") or 90)
     max_history = int(ctx.settings.get("max_history") or 80)
     upload_max_bytes = int(ctx.settings.get("upload_max_bytes") or 10 * 1024 * 1024)
+    multi_instance = bool(ctx.settings.get("multi_instance", True))
+    hub_dir = Path(str(ctx.settings.get("hub_dir") or hubmod.default_dir()))
+    hub_idle = int(ctx.settings.get("hub_idle_timeout") or 60)
     _JSON_BODY_MAX = 16 * 1024 * 1024  # JSON 请求体上限：防异常/恶意超大 Content-Length 全量读入内存
     _BODY_TOO_LARGE = object()         # _body 超限哨兵（与 JSON 解析失败区分，回 413）
     page_path = Path(ctx.dir) / "web" / "index.html"
     root_workspace = Path(getattr(ctx, "workspace", Path.cwd())).resolve()
+    instance_name = str(ctx.settings.get("instance_name") or "").strip() or root_workspace.name or "BAWCode"
+    started_at = time.time()
     attachment_dir = root_workspace / ".bawcode" / "attachments" / "remote"
     attachment_dir.mkdir(parents=True, exist_ok=True)
 
     def _login_password() -> str:
         """登录密码：取自插件配置，逐次读取（设置面板改动即时生效）；留空即关闭密码登录"""
         return str(ctx.settings.get("login_password") or "")
+
+    pushed_password = _login_password()
 
     # ---- 密钥 ----
 
@@ -438,6 +479,15 @@ def setup(ctx: PluginContext):
         if st.httpd is None:
             return (f"远程控制服务未运行（/remote on 启动）\n"
                     f"{exp_state}\n密码登录: {pwd_state}")
+        if st.hub is not None:
+            return (
+                f"远程控制链接: {_link()}\n"
+                f"统一入口 {st.hub.get('bind') or bind}:{port} · 协调中心 pid {st.hub.get('pid')} · "
+                f"浏览器{'在线' if st.hub_online else '不在线'} · {exp_state}\n"
+                f"本实例 {instance_name} · 同机实例用 /remote list 查看\n"
+                f"密码登录: {pwd_state}\n"
+                "（同一台电脑上的 BAWCode 实例共用此入口，网页内可切换实例）"
+            )
         return (
             f"远程控制链接: {_link()}\n"
             f"服务 {bind}:{port} · 浏览器在线 {len(st.clients)} · {exp_state}\n"
@@ -450,7 +500,7 @@ def setup(ctx: PluginContext):
     def _broadcast(event: dict) -> None:
         raw = json.dumps(event, ensure_ascii=False)
         with st.lock:
-            targets = list(st.clients)
+            targets = list(st.clients) + list(st.hub_clients)
         for client_q, _epoch in targets:
             try:
                 client_q.put_nowait(raw)
@@ -553,9 +603,12 @@ def setup(ctx: PluginContext):
     # ---- 工具确认远程代答（tool_confirm 变换链：返回 dict 生效，None 交回终端面板）----
 
     def _browser_online() -> bool:
-        """浏览器在线判定：有 SSE 连接，或 CLIENT_TTL 内有鉴权请求（刷新/休眠只断 SSE）"""
+        """浏览器在线判定：有 SSE 连接，或 CLIENT_TTL 内有鉴权请求（刷新/休眠只断 SSE）；
+        经协调中心接入时只认其回推的真实浏览器在线，协调中心自身的订阅与转发不算"""
         with st.lock:
-            return bool(st.clients) or (time.monotonic() - st.last_client_seen) < CLIENT_TTL
+            if st.clients or (time.monotonic() - st.last_client_seen) < CLIENT_TTL:
+                return True
+            return st.hub_online and (time.monotonic() - st.hub_presence_at) < HUB_PRESENCE_TTL
 
     def _is_cancelled() -> bool:
         """宿主回合取消信号（tool_confirm/ui_request payload 里的 cancelled 被宿主剥走，只能轮询 runner）"""
@@ -809,9 +862,31 @@ def setup(ctx: PluginContext):
                 info["workflow"] = str(getattr(session, "pending_workflow", "") or "") if session is not None else ""
             except Exception:
                 pass
+        if getattr(ctx.host, "bee", None) is not None and session is not None:
+            try:
+                snap = ctx.host.bee.snapshot_for_ui(session) or {}
+                if snap:
+                    esc_open = 0
+                    for esc in (snap.get("escalations") or {}).values():
+                        if str(esc.get("status") or "") in ("open", "awaiting_a", "user_answered"):
+                            esc_open += 1
+                    agents = list((snap.get("agents") or {}).values())
+                    info["bee"] = {
+                        "active": bool(snap.get("active")),
+                        "paused": bool(snap.get("paused")),
+                        "agents": len(agents),
+                        "running": sum(1 for a in agents if str(a.get("status") or "") in ("queued", "running")),
+                        "escalations": esc_open,
+                        "board": len(snap.get("board") or []),
+                        "correction_rounds": int(snap.get("correction_rounds") or 0),
+                    }
+                else:
+                    info["bee"] = {"active": False}
+            except Exception:
+                pass
         info["tokens"] = _tokens_info()
         with st.lock:
-            clients_n = len(st.clients)
+            clients_n = len(st.clients) + (st.hub_viewers if st.hub_online else 0)
         return {
             "busy": _busy(),
             "queue": queue_len,
@@ -1356,6 +1431,150 @@ def setup(ctx: PluginContext):
                 "task_prompt": spec.get("task_prompt") or "", "builtin": False,
             })
         return {"ok": True, "records": records, "roles": ctx.host.agents.roles_listing(), "roles_list": roles_list}
+
+    def _bee_role_label(role: str) -> str:
+        return {
+            "planner": "规划", "coordinator": "指导", "worker": "工作", "reviewer": "验收",
+        }.get(str(role or ""), str(role or ""))
+
+    def _bee_listing() -> dict:
+        """协作模式快照（TUI bee_view 同一份只读数据）：名册/信息板/裁决单"""
+        if getattr(ctx.host, "bee", None) is None:
+            return {"ok": False, "message": "宿主缺少 bee 服务"}
+        session, err = _require_session()
+        if err:
+            return err
+        try:
+            active = bool(ctx.host.bee.is_active(session))
+            snap = ctx.host.bee.snapshot_for_ui(session) or {}
+        except Exception as e:
+            return {"ok": False, "message": f"协作状态读取失败: {e}"}
+        if not active or not snap:
+            return {"ok": True, "active": False, "agents": [], "board": [], "escalations": []}
+        agents_map = snap.get("agents") or {}
+        order = {"coordinator": 0, "worker": 1, "reviewer": 2}
+        agents = []
+        for ent in agents_map.values():
+            item = dict(ent)
+            item["role_label"] = _bee_role_label(item.get("role"))
+            item["status"] = str(item.get("status") or "")
+            item["status_label"] = ctx.host.agents.status_label(item["status"]) if ctx.host.agents is not None else item["status"]
+            item["parent_id"] = str(item.get("parent_id") or "A")
+            agents.append(item)
+        agents.sort(key=lambda x: (order.get(str(x.get("role") or ""), 3), str(x.get("id") or "")))
+        esc_status_open = ("open", "awaiting_a", "user_answered")
+        escalations = []
+        for esc in (snap.get("escalations") or {}).values():
+            item = dict(esc)
+            item["reporter_label"] = _bee_role_label(item.get("reporter_role"))
+            item["open"] = str(item.get("status") or "") in esc_status_open
+            escalations.append(item)
+        escalations.sort(key=lambda x: str(x.get("id") or ""))
+        board = [dict(e) for e in (snap.get("board") or [])]
+        board.sort(key=lambda x: int(x.get("seq") or 0))
+        for e in board:
+            e["role_label"] = _bee_role_label(e.get("role"))
+        counts = {
+            "agents": len(agents),
+            "running": sum(1 for a in agents if a["status"] in ("queued", "running")),
+            "open_escalations": sum(1 for x in escalations if x["open"]),
+            "board": len(board),
+        }
+        return {
+            "ok": True, "active": True, "paused": bool(snap.get("paused")),
+            "correction_rounds": int(snap.get("correction_rounds") or 0),
+            "agents": agents, "board": board[-50:], "escalations": escalations[-30:],
+            "counts": counts,
+        }
+
+    def _bee_state_for_op() -> tuple[Any, Any, Optional[dict]]:
+        if getattr(ctx.host, "bee", None) is None:
+            return None, None, {"ok": False, "message": "宿主缺少 bee 服务"}
+        session, err = _require_session()
+        if err:
+            return None, None, err
+        state = ctx.host.bee.get_state(session)
+        return session, state, None
+
+    def _op_bee_control(action: str) -> dict:
+        """生命周期：on/pause/continue/cancel。操作语义与 /bee 命令一致"""
+        action = str(action or "").strip().lower()
+        if getattr(ctx.host, "bee", None) is None:
+            return {"ok": False, "message": "宿主缺少 bee 服务"}
+        session, err = _require_session()
+        if err:
+            return err
+        if action == "on":
+            if _busy():
+                return {"ok": False, "message": "回合进行中：请先停止后再开启协作模式"}
+            ok, msg = ctx.host.bee.activate(ctx.config, session)
+            if not ok:
+                return {"ok": False, "message": msg}
+            app = _app()
+            if app is not None:
+                enter = getattr(app, "bee_reset_view", None)
+                if callable(enter):
+                    try:
+                        enter()
+                    except Exception:
+                        pass
+            _broadcast({"t": "reset"})
+            return {"ok": True, "result": "协作模式已开启：下一条消息将交给规划智能体 A 拆解编排"}
+        state = ctx.host.bee.get_state(session)
+        if state is None or not getattr(state, "active", False):
+            return {"ok": False, "message": "协作模式未激活"}
+        if action in ("pause", "continue"):
+            ok, msg = ctx.host.bee.set_paused(ctx.config, session, action == "pause")
+            if not ok:
+                return {"ok": False, "message": msg}
+            _broadcast({"t": "reset"})
+            return {"ok": True, "result": "协作已暂停" if action == "pause" else "协作已恢复"}
+        if action == "cancel":
+            count = ctx.host.bee.shutdown_collaboration(ctx.config, state, reason="remote")
+            _broadcast({"t": "reset"})
+            return {"ok": True, "result": f"协作模式已退出：{count} 个智能体已取消；各自记录保留在 data/subagents 可查询"}
+        return {"ok": False, "message": "action 须为 on/pause/continue/cancel 之一"}
+
+    def _op_bee_message(text: str) -> dict:
+        """用户从网页发给规划者 A 的定向消息：与终端输入同通道（排队/插话由前端通用输入负责，
+        这里作为协作面板内的快捷补充，直接进 A 的收件箱并唤醒）"""
+        text = str(text or "").strip()
+        if not text:
+            return {"ok": False, "message": "消息内容不能为空"}
+        session, state, err = _bee_state_for_op()
+        if err:
+            return err
+        if state is None or not getattr(state, "active", False):
+            return {"ok": False, "message": "协作模式未激活"}
+        rt = dict(ctx.runtime)
+        rt["config"] = ctx.config
+        rt["session"] = session
+        ok, msg = ctx.host.bee.send_dm(ctx.config, state, "用户", "user", "A", text, rt, kind="user_dm")
+        if not ok:
+            return {"ok": False, "message": msg}
+        _broadcast({"t": "reset"})
+        return {"ok": True, "result": msg}
+
+    def _op_bee_rule(esc_id: str, answer: str) -> dict:
+        """用户直接终裁裁决单：越过了「A 结合用户意见代裁」的一步，裁决人标记为 用户。
+        仅在裁决单仍开放时生效；送达路径与 A 的 bee_rule 相同（resolve_escalation → send_dm）"""
+        esc_id = str(esc_id or "").strip()
+        answer = str(answer or "").strip()
+        if not esc_id or not answer:
+            return {"ok": False, "message": "缺少裁决单 id 或裁决内容"}
+        session, state, err = _bee_state_for_op()
+        if err:
+            return err
+        if state is None or not getattr(state, "active", False):
+            return {"ok": False, "message": "协作模式未激活"}
+        rt = dict(ctx.runtime)
+        rt["config"] = ctx.config
+        rt["session"] = session
+        ok, msg = ctx.host.bee.resolve_escalation(ctx.config, state, esc_id, answer, "用户", rt)
+        if not ok:
+            return {"ok": False, "message": msg}
+        _broadcast({"t": "reset"})
+        return {"ok": True, "result": msg}
 
     def _skills_listing() -> dict:
         if ctx.host.skills is None:
@@ -1926,7 +2145,15 @@ def setup(ctx: PluginContext):
             return True
         return _login_token_valid(value)
 
+    def _hub_internal(handler) -> bool:
+        """协调中心对实例的内部访问：只认内部密钥，且不作为浏览器在线证据"""
+        secret = str((st.hub or {}).get("secret") or "")
+        given = handler.headers.get(hubmod.INTERNAL_HEADER) or ""
+        return bool(secret) and hmac.compare_digest(secret.encode("utf-8"), given.encode("utf-8"))
+
     def _check_auth(self) -> bool:
+        if _hub_internal(self):
+            return True
         params = parse_qs(urlparse(self.path).query)
         given = [value for name in ("key", "token") for value in params.get(name, [])]
         # 登录 cookie（HttpOnly，密码登录成功后下发；reload/重启后仍有效，改密码或 revoke 即失效）
@@ -2123,6 +2350,8 @@ def setup(ctx: PluginContext):
                     self._json(200, _plugins_listing())
                 elif path == "/api/workflows":
                     self._json(200, _workflows_listing())
+                elif path == "/api/bee":
+                    self._json(200, _bee_listing())
                 elif path == "/api/undo":
                     self._json(200, _undo_listing())
                 elif path == "/api/commands":
@@ -2185,10 +2414,12 @@ def setup(ctx: PluginContext):
                     self._json(404, {"ok": False, "message": "not found"})
 
             def _do_events(self):
+                internal = _hub_internal(self)
                 client_q = queue.Queue(maxsize=400)
                 client = (client_q, st.key_epoch)  # (队列, 密钥纪元)：revoke 时纪元变化即断开
+                pool = st.hub_clients if internal else st.clients
                 with st.lock:
-                    st.clients.add(client)
+                    pool.add(client)
                 self.close_connection = True
                 try:
                     self.send_response(200)
@@ -2205,7 +2436,8 @@ def setup(ctx: PluginContext):
                             raw = client_q.get(timeout=SSE_HEARTBEAT)
                         except queue.Empty:
                             raw = None
-                        if st.shutdown_flag.is_set() or client[1] != st.key_epoch or _key_expired():
+                        kicked = not internal and (client[1] != st.key_epoch or _key_expired())
+                        if st.shutdown_flag.is_set() or kicked:
                             break
                         try:
                             if raw is None:
@@ -2219,7 +2451,7 @@ def setup(ctx: PluginContext):
                     pass
                 finally:
                     with st.lock:
-                        st.clients.discard(client)
+                        pool.discard(client)
             def do_POST(self):
                 try:
                     self._route_post()
@@ -2238,6 +2470,30 @@ def setup(ctx: PluginContext):
                 if path == "/api/logout":
                     cookie = f"{LOGIN_COOKIE}=; HttpOnly; Path=/; Max-Age=0; SameSite=Lax"
                     self._json(200, {"ok": True}, extra_headers=[("Set-Cookie", cookie)])
+                    return
+                if path.startswith("/internal/"):
+                    if not _hub_internal(self):
+                        self._json(403, {"ok": False, "message": "内部密钥无效"})
+                        return
+                    data = self._body()
+                    if path != "/internal/presence":
+                        self._json(404, {"ok": False, "message": "not found"})
+                        return
+                    if data is _BODY_TOO_LARGE:
+                        self._json(413, {"ok": False, "message": "请求体超过大小上限（16MB）"})
+                        return
+                    if not isinstance(data, dict):
+                        self._json(400, {"ok": False, "message": "请求体不是合法 JSON"})
+                        return
+                    try:
+                        viewers, browsers = int(data.get("viewers") or 0), int(data.get("browsers") or 0)
+                    except (TypeError, ValueError):
+                        self._json(400, {"ok": False, "message": "viewers/browsers 须为整数"})
+                        return
+                    st.hub_online = bool(data.get("online"))
+                    st.hub_viewers, st.hub_browsers = max(viewers, 0), max(browsers, 0)
+                    st.hub_presence_at = time.monotonic()
+                    self._json(200, {"ok": True})
                     return
                 if not _check_auth(self):
                     self._deny()
@@ -2379,6 +2635,12 @@ def setup(ctx: PluginContext):
                     self._json(200, _op_agent_save(data))
                 elif path == "/api/agent/delete":
                     self._json(200, _op_agent_delete(str(data.get("id") or ""), bool(data.get("confirm"))))
+                elif path == "/api/bee/control":
+                    self._json(200, _op_bee_control(str(data.get("action") or "")))
+                elif path == "/api/bee/message":
+                    self._json(200, _op_bee_message(str(data.get("text") or "")))
+                elif path == "/api/bee/rule":
+                    self._json(200, _op_bee_rule(str(data.get("escalation_id") or ""), str(data.get("answer") or "")))
                 elif path == "/api/undo":
                     which = data.get("which", "last")
                     checkpoint = data.get("checkpoint")
@@ -2408,10 +2670,114 @@ def setup(ctx: PluginContext):
 
         return Handler
 
+    def _listen(host: str, candidate: int) -> ThreadingHTTPServer:
+        httpd = _Server((host, candidate), _make_handler(), ctx.log)
+        st.httpd = httpd
+        st.shutdown_flag.clear()
+        st.thread = threading.Thread(
+            target=st.httpd.serve_forever, kwargs={"poll_interval": 0.5},
+            daemon=True, name="remote-control-http",
+        )
+        st.thread.start()
+        return httpd
+
+    def _adopt_key(key) -> None:
+        if not isinstance(key, dict) or not key.get("key") or key.get("key") == st.key_data.get("key"):
+            return
+        st.key_data = key
+        st.key_epoch += 1
+        try:
+            (ctx.storage_dir() / "key.json").write_text(
+                json.dumps(key, ensure_ascii=False, indent=2), encoding="utf-8")
+        except OSError:
+            pass
+
+    def _hub_status() -> dict:
+        s = _status_fields(_session())
+        bee, tokens = s.get("bee") or {}, s.get("tokens") or {}
+        with st.lock:
+            pending, asks = len(st.confirms), len(st.asks)
+        return {
+            "busy": bool(s.get("busy")), "status": str(s.get("status") or ""),
+            "phase": str(s.get("phase") or ""), "model": str(s.get("model") or ""),
+            "mode": str(s.get("mode") or ""), "mode_label": str(s.get("mode_label") or s.get("mode") or ""),
+            "session_title": str((s.get("session") or {}).get("title") or ""),
+            "pending": pending, "asks": asks, "bee_active": bool(bee.get("active")),
+            "bee_escalations": int(bee.get("escalations") or 0),
+            "context_tokens": int(tokens.get("context_tokens") or 0),
+            "context_window": int(tokens.get("context_window") or 0),
+        }
+
+    def _hub_join():
+        """接入协调中心（不存在则拉起）并注册本实例；成功返回协调中心信息，失败返回 None"""
+        nonlocal port
+        info = hubmod.ensure(hub_dir, port, bind, hub_idle, st.key_data, _login_password(),
+                             Path(ctx.dir) / "web")
+        if info is None:
+            return None
+        code, data = hubmod.register(info, {
+            "instance_id": st.instance_id, "pid": os.getpid(),
+            "port": st.httpd.server_address[1] if st.httpd is not None else 0,
+            "name": instance_name, "workspace": str(root_workspace), "started_at": started_at,
+            "password": _login_password(), "protocol": hubmod.PROTOCOL, "status": _hub_status(),
+        })
+        if code != 200 or not data.get("ok"):
+            ctx.log.warn("向协调中心注册失败（HTTP %s）: %s", code, data.get("message") or "")
+            return None
+        st.hub = info
+        port = int(info.get("port") or port)
+        _adopt_key(data.get("key"))
+        return info
+
+    def _hb_loop() -> None:
+        """周期心跳：上报状态摘要、回读浏览器在线；协调中心失联后退避重连并重新注册"""
+        nonlocal pushed_password
+        backoff = 1.0
+        while True:
+            if st.hb_stop.wait(HUB_HEARTBEAT if st.hub is not None else backoff):
+                return
+            info = st.hub
+            if info is None:
+                if st.httpd is not None and _hub_join() is not None:
+                    backoff = 1.0
+                else:
+                    backoff = min(backoff * 2.0, 15.0)
+                continue
+            code, data = hubmod.heartbeat(info, st.instance_id, _hub_status())
+            if code == 200 and data.get("ok"):
+                backoff = 1.0
+                st.hub_online = bool(data.get("online"))
+                st.hub_viewers = int(data.get("viewers") or 0)
+                st.hub_browsers = int(data.get("browsers") or 0)
+                st.hub_presence_at = time.monotonic()
+                _adopt_key(data.get("key"))
+                current = _login_password()
+                if current != pushed_password:
+                    pushed_password = current
+                    hubmod.set_password(info, current)
+                continue
+            st.hub, st.hub_online = None, False
+            backoff = 1.0
+
     def _start_server() -> str:
         nonlocal port
         if st.httpd is not None:
             return "远程控制服务已在运行"
+        if multi_instance:
+            try:
+                _listen("127.0.0.1", 0)
+            except OSError as e:
+                ctx.log.warn("实例服务启动失败: %s", e)
+            if st.httpd is not None:
+                joined = _hub_join()
+                if joined is not None:
+                    st.hb_stop.clear()
+                    st.hb_thread = threading.Thread(target=_hb_loop, daemon=True, name="remote-control-hub")
+                    st.hb_thread.start()
+                    ctx.log.info("已接入远程控制协调中心 %s:%s", joined.get("bind") or bind, port)
+                    return _status_line()
+                ctx.log.warn("协调中心不可用，remote-control 回退单实例直连模式")
+                _stop_server()
         httpd = None
         last_err: Optional[Exception] = None
         for candidate in range(port, port + 10):
@@ -2442,6 +2808,11 @@ def setup(ctx: PluginContext):
         httpd, thread = st.httpd, st.thread
         if httpd is None:
             return "远程控制服务未在运行"
+        st.hb_stop.set()
+        if st.hub is not None:
+            hubmod.unregister(st.hub, st.instance_id)
+            st.hub = None
+            st.hub_online, st.hub_viewers, st.hub_browsers = False, 0, 0
         st.httpd = None
         st.thread = None
         st.shutdown_flag.set()
@@ -2460,16 +2831,49 @@ def setup(ctx: PluginContext):
 
     # ---- 斜杠命令 ----
 
+    def _remote_list() -> str:
+        if st.hub is None:
+            return "当前为单实例直连模式，未接入协调中心。\n" + _status_line()
+        code, data = hubmod.instances(st.hub)
+        if code != 200 or not data.get("ok"):
+            return "协调中心暂无响应（正在自动重连），稍后重试。"
+        rows = ["  实例             PID     状态      当前会话",
+                "  " + "-" * 62]
+        for item in data.get("instances") or []:
+            if not item.get("online"):
+                state = "离线"
+            elif item.get("pending") or item.get("asks"):
+                state = "等待处理"
+            elif item.get("busy"):
+                state = "执行中"
+            else:
+                state = "空闲"
+            mark = "*" if item.get("id") == st.instance_id else " "
+            rows.append(f"{mark} {str(item.get('name') or '')[:16]:<16} "
+                        f"{str(item.get('pid')):<7} {state:<8} {item.get('session_title') or '—'}")
+        online = sum(1 for item in data.get("instances") or [] if item.get("online"))
+        rows.append(f"\n共 {online} 个在线实例 · 协调中心 pid {st.hub.get('pid')} · "
+                    f"浏览器{'在线' if st.hub_online else '不在线'}（* 为本实例）")
+        return "\n".join(rows)
+
     def _cmd_remote(cctx, args):
         arg = (args or "").strip().lower()
         if arg == "on":
             return _start_server()
         if arg == "off":
             return _stop_server()
+        if arg == "list":
+            return _remote_list()
         if arg == "revoke":
-            st.key_data = _load_or_create_key(revoke=True)
-            st.key_epoch += 1
-            _broadcast({"t": "kick"})  # 旧密钥连接将被断开，重连时 403
+            if st.hub is not None:
+                code, data = hubmod.revoke(st.hub)
+                if code != 200 or not data.get("ok"):
+                    return "协调中心暂无响应，密钥未重置（稍后重试）"
+                _adopt_key(data.get("key"))
+            else:
+                st.key_data = _load_or_create_key(revoke=True)
+                st.key_epoch += 1
+                _broadcast({"t": "kick"})  # 旧密钥连接将被断开，重连时 403
             ctx.notify("[远程控制] 密钥已重置，旧链接全部失效，新链接:")
             return _status_line()
         return _status_line()
@@ -2479,13 +2883,14 @@ def setup(ctx: PluginContext):
             {"name": "/remote revoke", "hint": "重置密钥并使旧链接失效", "source": "arg", "callable": True},
             {"name": "/remote on", "hint": "启动远程控制服务", "source": "arg", "callable": True},
             {"name": "/remote off", "hint": "停止远程控制服务", "source": "arg", "callable": True},
+            {"name": "/remote list", "hint": "查看同机全部 BAWCode 实例", "source": "arg", "callable": True},
         ]
         return [i for i in items if i["name"].lower().endswith((arg or "").lower())] or items
 
     ctx.register_command(
         "/remote",
-        hint="远程控制：显示链接 / 重置密钥 / 启停服务",
-        usage="/remote [revoke|on|off]",
+        hint="远程控制：显示链接 / 同机实例列表 / 重置密钥 / 启停服务",
+        usage="/remote [revoke|on|off|list]",
         handler=_cmd_remote,
         completer=_complete_remote,
     )

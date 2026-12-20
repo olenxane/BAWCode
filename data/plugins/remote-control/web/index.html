@@ -73,6 +73,48 @@
   #session-bar .s-title { color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   #session-bar .grow { flex: 1; }
 
+  /* 实例栏：协调中心模式下显示，切换同机 BAWCode 实例并查看各自状态 */
+  #inst-bar {
+    display: flex; align-items: center; gap: 6px; padding: 5px 10px;
+    background: var(--card); border-bottom: 1px solid var(--line); z-index: 19;
+  }
+  #inst-list { display: flex; gap: 6px; overflow-x: auto; flex: 1; min-width: 0; scrollbar-width: none; }
+  #inst-list::-webkit-scrollbar { display: none; }
+  .inst {
+    display: inline-flex; align-items: center; gap: 6px; flex: none; padding: 4px 10px; border-radius: 999px;
+    background: var(--bg); color: var(--dim); font-size: 12px; border: 1px solid transparent; max-width: 44vw;
+  }
+  .inst .dot { width: 7px; height: 7px; }
+  .inst-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .inst.cur { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-deep); font-weight: 600; }
+  .inst.busy .dot { background: var(--green); animation: inst-pulse 1.4s ease-in-out infinite; }
+  .inst.wait .dot { background: var(--amber); animation: none; }
+  .inst.off { opacity: .55; }
+  .inst-badge {
+    flex: none; min-width: 16px; height: 16px; padding: 0 5px; border-radius: 999px; background: var(--amber);
+    color: #fff; font-size: 11px; line-height: 16px; text-align: center; font-weight: 600;
+  }
+  @keyframes inst-pulse { 50% { opacity: .3; } }
+  #inst-more {
+    flex: none; padding: 4px 10px; border-radius: 999px; background: var(--bg);
+    color: var(--dim); font-size: 12px; white-space: nowrap;
+  }
+  #inst-more.alert { background: var(--amber-soft); color: var(--amber); font-weight: 600; }
+  .ov-sec { font-size: 12px; color: var(--dim); font-weight: 600; padding: 8px 10px 4px; }
+  .ov-row { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 10px; cursor: pointer; }
+  .ov-row:hover { background: var(--bg); }
+  .ov-row.cur { cursor: default; background: var(--accent-soft); }
+  .ov-main { flex: 1; min-width: 0; }
+  .ov-name { font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ov-sub { font-size: 12px; color: var(--faint); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .ov-state { flex: none; font-size: 12px; color: var(--dim); white-space: nowrap; }
+  .ov-state.wait { color: var(--amber); font-weight: 600; }
+  .ov-state.run { color: var(--green); }
+  .ov-item { padding: 8px 10px; border-radius: 10px; background: var(--bg); margin-bottom: 8px; }
+  .ov-item .ov-name, .ov-item .ov-sub { white-space: normal; }
+  .ov-item .ov-sub { margin: 2px 0 6px; }
+  .ov-item .btns { display: flex; gap: 6px; flex-wrap: wrap; }
+
   /* ============ 消息区 ============ */
   main { flex: 1; overflow-y: auto; padding: 14px 14px 18px; scroll-behavior: smooth; }
   #plan-banner {
@@ -391,6 +433,36 @@
   .tag { flex: none; font-size: 12px; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-deep); }
   .tag.gray { background: var(--bg); color: var(--faint); border: 1px solid var(--line); }
 
+  /* 协作模式（/bee）面板 */
+  .bee-card { background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
+  .bee-summary { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .bee-summary .tag { font-size: 11.5px; }
+  .bee-agent { padding: 7px 0; border-top: 1px solid var(--line); }
+  .bee-agent:first-child { border-top: none; }
+  .bee-agent .a-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
+  .bee-agent .a-id { font-family: var(--mono); font-size: 12.5px; font-weight: 650; color: var(--ink); flex: none; }
+  .bee-agent .a-role { flex: none; font-size: 11.5px; padding: 0 6px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-deep); }
+  .bee-agent .a-status { flex: none; font-size: 11.5px; color: var(--faint); }
+  .bee-agent .a-status.running { color: var(--green); }
+  .bee-agent .a-status.error { color: var(--red); }
+  .bee-agent .a-parent { margin-left: auto; flex: none; font-size: 11.5px; color: var(--faint); }
+  .bee-agent .a-task { margin-top: 2px; font-size: 12px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bee-block-title { margin: 10px 0 5px; font-size: 12px; color: var(--faint); display: flex; align-items: center; gap: 6px; }
+  .bee-board-item, .bee-esc-item { padding: 7px 0; border-top: 1px solid var(--line); font-size: 12px; }
+  .bee-board-item:first-child, .bee-esc-item:first-child { border-top: none; }
+  .bee-board-item .b-meta, .bee-esc-item .e-meta { color: var(--faint); font-size: 11.5px; margin-bottom: 2px; }
+  .bee-board-item .b-text, .bee-esc-item .e-q { color: var(--dim); white-space: pre-wrap; word-break: break-word; }
+  .bee-esc-item .e-ctx { margin-top: 3px; color: var(--faint); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; }
+  .bee-esc-item .e-answer { margin-top: 3px; color: var(--accent-deep); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; }
+  .bee-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
+  .bee-message-row { display: flex; gap: 6px; margin-top: 8px; }
+  .bee-message-row input {
+    flex: 1; min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 6px 9px;
+    font: inherit; font-size: 12.5px; outline: none; background: var(--card);
+  }
+  .bee-message-row input:focus { border-color: var(--accent); }
+  .bee-empty { color: var(--faint); font-size: 12px; padding: 6px 2px; }
+
   /* 模式分段选择 */
   .seg { display: flex; background: var(--bg); border: 1px solid var(--line); border-radius: 11px; padding: 3px; gap: 3px; }
   .seg button {
@@ -627,6 +699,10 @@
         </div>
       </div>
       <div class="d-sec">
+        <div class="s-head">协作模式<button class="d-refresh" data-act="refresh-bee">刷新</button></div>
+        <div class="bee-card" id="bee-panel"><div class="empty-note">加载中…</div></div>
+      </div>
+      <div class="d-sec">
         <div class="s-head">Agent 角色<button class="d-refresh" data-act="refresh-agents">刷新</button></div>
         <div class="d-card" id="agent-list"><div class="empty-note">加载中…</div></div>
         <div class="btn-row">
@@ -678,6 +754,10 @@
       <button class="chip" id="chip-settings" title="设置" aria-label="设置" style="font-size:15px;padding:3px 8px">⚙</button>
     </div>
   </header>
+  <div id="inst-bar" hidden>
+    <div id="inst-list" role="tablist" aria-label="本机 BAWCode 实例"></div>
+    <button id="inst-more" title="实例总览与待处理" aria-label="实例总览与待处理">总览</button>
+  </div>
   <div id="session-bar">
     <span class="s-title" id="s-title">—</span>
     <span class="grow"></span>
@@ -767,8 +847,9 @@ async function api(path, body) {
   const opt = body === undefined ? {} : {
     method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body)
   };
-  const sep = path.includes("?") ? "&" : "?";  // path 自带 query 时用 & 接 token，防吞参
-  const res = await fetch(path + (CRED ? `${sep}token=${encodeURIComponent(CRED)}` : ""), opt);
+  const target = iPath(path);
+  const sep = target.includes("?") ? "&" : "?";  // path 自带 query 时用 & 接 token，防吞参
+  const res = await fetch(target + (CRED ? `${sep}token=${encodeURIComponent(CRED)}` : ""), opt);
   let j = {};
   try { j = await res.json(); } catch (e) { /* 非 JSON 响应 */ }
   j.__status = res.status;
@@ -800,7 +881,7 @@ function clearCredential() {
 /* 语法高亮样式：monokai 词法配色，作用域 .hl，启动时一次性注入 */
 async function loadHlCss() {
   try {
-    const res = await fetch("/api/hlcss" + qs());
+    const res = await fetch(iPath("/api/hlcss") + qs());
     if (!res.ok) return;
     const css = await res.text();
     const st = el("style");
@@ -864,6 +945,7 @@ function prepareModal(scrim, modal, label) {
 }
 function closeModal(scrim) {
   const previous = modalReturnFocus.get(scrim);
+  clearInterval(scrim._refreshTimer);
   scrim.remove();
   if (previous && previous.isConnected) previous.focus();
 }
@@ -1545,6 +1627,10 @@ function renderHeader(s) {
   }
   if (t.billed_tokens) bits.push(`LLM实例累计计费 ${t.billed_tokens}`);
   if (t.balance !== undefined) bits.push(`余额 ${t.balance}${t.balance_currency || ""}`);
+  const bee = s.bee || {};
+  if (bee.active) {
+    bits.push(`协作${bee.paused ? "暂停" : "中"} ${bee.agents || 0}个${bee.escalations ? ` · 待裁决${bee.escalations}` : ""}`);
+  }
   const exp = (s.expires_at || "").replace("T", " ").slice(0, 16);
   bits.push(`密钥至 ${exp}`);
   bits.push(`在线 ${s.clients}`);
@@ -1589,10 +1675,13 @@ function renderRetry(s) {
 let fetching = null;
 let lastSig = "";
 async function fetchState(force) {
-  if (fetching) return fetching;
-  fetching = (async () => {
+  if (fetching && fetching.epoch === viewEpoch) return fetching.promise;
+  const job = { epoch: viewEpoch, promise: null };
+  fetching = job;
+  job.promise = (async () => {
     try {
       const s = await api("/api/state");
+      if (job.epoch !== viewEpoch) return;  // 切换实例后才到达的旧实例快照：丢弃，不落到新实例的视图
       if (s.__status === 403) {
         AUTHED = false;
         clearCredential();
@@ -1608,6 +1697,7 @@ async function fetchState(force) {
       setBusy(!!s.busy);
       renderHeader(s);
       renderRetry(s);
+      refreshBeeFromStatus(s);
       const exp = (s.expires_at || "").replace("T", " ").slice(0, 16);
       setConn("on");
       // 消息区全量重绘带签名门禁：无变化不动 DOM（保滚动与展开态）
@@ -1636,12 +1726,12 @@ async function fetchState(force) {
       syncConfirms(s.pending || []);
       syncAsks(s.asks || []);
     } catch (e) {
-      setConn("err");
+      if (job.epoch === viewEpoch) setConn("err");
     } finally {
-      fetching = null;
+      if (fetching === job) fetching = null;
     }
   })();
-  return fetching;
+  return job.promise;
 }
 
 /* 会话条/顶栏实时轮询：/api/status 只回状态字段（不含消息列表，比 /api/state 轻得多），
@@ -1650,8 +1740,10 @@ let statusPolling = false;
 async function pollStatus() {
   if (statusPolling || document.hidden || !AUTHED || !$("login-screen").hidden || !$("banner").hidden) return;
   statusPolling = true;
+  const epoch = viewEpoch;
   try {
     const s = await api("/api/status");
+    if (epoch !== viewEpoch) return;  // 切换实例后才到达的旧实例状态：丢弃
     if (s.__status === 403) { fetchState(); return; }  // 凭据失效：交给 fetchState 统一走登录/横幅
     if (!s.ok) return;
     const wasBusy = state.busy;
@@ -1659,7 +1751,8 @@ async function pollStatus() {
     setBusy(!!s.busy);
     renderHeader(s);
     renderRetry(s);
-    if (wasBusy && !state.busy) fetchState(true);  // 漏收 turn_end：补一次全量刷新
+    refreshBeeFromStatus(s);
+    if (wasBusy && !state.busy) await fetchState(true);  // 漏收 turn_end：补一次全量刷新
   } catch (e) {
     /* 单次轮询失败忽略：下一轮重试，SSE 与 25s 全量拉取仍在兜底 */
   } finally {
@@ -1780,7 +1873,7 @@ async function refreshInputCompletions() {
   } catch (e) { if (epoch === completionEpoch) clearInputCompletions(); }
 }
 async function fetchFiles(query, depth) {
-  const url = "/api/files" + qs() + (CRED ? "&" : "?")
+  const url = iPath("/api/files") + qs() + (CRED ? "&" : "?")
     + "prefix=" + encodeURIComponent(query) + "&depth=" + depth;
   return await fetch(url).then(x => x.json());
 }
@@ -1838,7 +1931,7 @@ fileInput.addEventListener("change", async () => {
   const form = new FormData();
   form.append("file", file, file.name);
   try {
-    const res = await fetch("/api/upload" + qs(), { method: "POST", body: form });
+    const res = await fetch(iPath("/api/upload") + qs(), { method: "POST", body: form });
     const data = await res.json();
     if (!data.ok) { toast(data.message || "上传失败", true); return; }
     const text = input.value;
@@ -1875,14 +1968,23 @@ let es = null;
 function connect() {
   if (!AUTHED || !$("banner").hidden || !$("login-screen").hidden) return;
   if (es) es.close();
-  es = new EventSource("/api/events" + qs());
+  const view = HUB && CUR ? "/api/events?view=" + encodeURIComponent(CUR) + (CRED ? "&token=" + encodeURIComponent(CRED) : "")
+    : "/api/events" + qs();
+  es = new EventSource(view);
   es.onopen = () => { setConn("on"); fetchState(); };
   es.onerror = () => setConn("off", "连接中断，自动重连中…");
   es.onmessage = ev => {
     let p;
     try { p = JSON.parse(ev.data); } catch (e) { return; }
+    if (HUB && p.e) {  // 协调中心信封 {i: 实例, e: 事件}：非当前实例的只更新实例栏，不进本实例的视图
+      const from = p.i;
+      p = p.e;
+      if (from !== CUR) { onOtherEvent(from, p); return; }
+      if (["confirm", "confirm_done", "ask", "ask_done", "turn_start", "turn_end"].includes(p.t)) scheduleInstances();
+    }
     switch (p.t) {
       case "hello": setConn("on"); fetchState(); break;
+      case "instance": onInstanceEvent({ ...p, id: p.id || CUR }); break;
       case "turn_start":
         liveSeal();
         renderMessage({ role: "user", content: p.user_text });
@@ -2001,8 +2103,11 @@ document.querySelector(".d-tabs").addEventListener("keydown", e => {
 /* ---- 会话面板 ---- */
 async function loadSessions() {
   const cur = $("cur-session"), list = $("session-list");
+  const epoch = viewEpoch;
+  const instance = CUR;
   try {
     const r = await api("/api/sessions");
+    if (epoch !== viewEpoch || instance !== CUR) return;
     if (!r.ok) { cur.innerHTML = ""; cur.append(el("div", "empty-note", r.message || "读取失败")); return; }
     const items = r.sessions || [];
     const current = items.find(i => i.current);
@@ -2063,6 +2168,7 @@ async function loadControl() {
   renderTokenCard();
   loadModels();
   loadWorkflows();
+  loadBee();
   loadAgents();
   loadUndo();
 }
@@ -2140,6 +2246,176 @@ function agentOptions() {
   opts.push({ v: "type:system_prompt", label: "系统提示词注入（非 Agent）" });
   opts.push({ v: "type:skill", label: "技能清单注入（非 Agent）" });
   return opts;
+}
+
+/* ================= 协作模式面板（/bee） ================= */
+let beeDetailCache = null;
+let beeLoading = false;
+const BEE_STATUS_CLASS = { running: "running", queued: "running", done: "", error: "error", interrupted: "error", cancelled: "error", max_rounds: "error" };
+function beeEscStatusLabel(status) {
+  return { open: "待处理", awaiting_a: "待 A 裁决", user_answered: "用户已答复", resolved: "已裁决", void: "已作废" }[status] || status || "未知";
+}
+function beeAgentStatusClass(status) { return BEE_STATUS_CLASS[status] || ""; }
+function beeCtlBtn(act, text, cls) {
+  const b = el("button", "btn small" + (cls ? " " + cls : ""), text);
+  b.dataset.act = act;
+  return b;
+}
+function renderBeePanel(r) {
+  const box = $("bee-panel");
+  box.innerHTML = "";
+  if (!r.ok) { box.append(el("div", "empty-note", r.message || "读取失败")); return; }
+  if (!r.active) {
+    box.append(el("div", "bee-empty", "协作模式未激活。开启后，下一条消息会交给规划智能体 A 拆解编排。"));
+    const actions = el("div", "bee-actions");
+    actions.append(beeCtlBtn("bee-on", "开启协作", "primary"));
+    box.append(actions);
+    return;
+  }
+  const counts = r.counts || {};
+  const summary = el("div", "bee-summary");
+  summary.append(el("span", "tag", r.paused ? "已暂停" : "进行中"));
+  summary.append(el("span", "tag gray", `智能体 ${counts.agents || 0} · 活跃 ${counts.running || 0}`));
+  summary.append(el("span", "tag gray", `信息板 ${counts.board || 0}`));
+  summary.append(el("span", "tag gray", `未决裁决 ${counts.open_escalations || 0}`));
+  if (r.correction_rounds) summary.append(el("span", "tag gray", `修正 ${r.correction_rounds}`));
+  box.append(summary);
+
+  const actions = el("div", "bee-actions");
+  actions.append(beeCtlBtn(r.paused ? "bee-continue" : "bee-pause", r.paused ? "恢复协作" : "暂停协作"));
+  actions.append(beeCtlBtn("bee-cancel", "退出协作", "danger"));
+  box.append(actions);
+
+  const msgRow = el("div", "bee-message-row");
+  const msgInput = el("input");
+  msgInput.placeholder = "给规划智能体 A 发消息…";
+  msgInput.setAttribute("aria-label", "给规划智能体 A 发消息");
+  const msgBtn = el("button", "btn small", "发送");
+  msgBtn.dataset.act = "bee-message-send";
+  msgRow.append(msgInput, msgBtn);
+  box.append(msgRow);
+  box._beeMsgInput = msgInput;
+
+  const agents = r.agents || [];
+  box.append(el("div", "bee-block-title", `编排名册（${agents.length}）`));
+  if (!agents.length) box.append(el("div", "bee-empty", "尚未派发智能体"));
+  for (const a of agents) {
+    const item = el("div", "bee-agent");
+    const head = el("div", "a-head");
+    head.append(el("span", "a-id", a.id || "?"));
+    head.append(el("span", "a-role", a.role_label || a.role || ""));
+    head.append(el("span", "a-status " + beeAgentStatusClass(a.status), `${a.status_label || a.status}${a.rounds ? ` · ${a.rounds}轮` : ""}`));
+    head.append(el("span", "a-parent", `← ${a.parent_id || "A"}`));
+    item.append(head);
+    if (a.task) item.append(el("div", "a-task", a.task));
+    box.append(item);
+  }
+
+  const escs = r.escalations || [];
+  box.append(el("div", "bee-block-title", `裁决单（${escs.length}）`));
+  if (!escs.length) box.append(el("div", "bee-empty", "暂无裁决单"));
+  for (const escd of escs) {
+    const item = el("div", "bee-esc-item");
+    item.append(el("div", "e-meta", `${escd.id} · ${beeEscStatusLabel(escd.status)} · 来自 ${escd.reporter}（${escd.reporter_label || escd.reporter_role || ""}） · ${escd.ts || ""}`));
+    item.append(el("div", "e-q", escd.question || ""));
+    if (escd.context) item.append(el("div", "e-ctx", `上下文：${escd.context}`));
+    if (escd.user_answer) item.append(el("div", "e-answer", `用户答复：${escd.user_answer}`));
+    if (escd.answer) item.append(el("div", "e-answer", `裁决（${escd.ruled_by || "?"}）：${escd.answer}`));
+    if (escd.open) {
+      const row = el("div", "bee-actions");
+      const btn = el("button", "btn small primary", "裁决");
+      btn.onclick = () => openBeeRuleModal(escd);
+      row.append(btn);
+      item.append(row);
+    }
+    box.append(item);
+  }
+
+  const board = r.board || [];
+  box.append(el("div", "bee-block-title", `信息板（${board.length}）`));
+  if (!board.length) box.append(el("div", "bee-empty", "信息板暂无内容"));
+  for (const e of board.slice().reverse()) {
+    const item = el("div", "bee-board-item");
+    item.append(el("div", "b-meta", `#${e.seq} · ${e.author}（${e.role_label || e.role || ""}） · ${e.ts || ""}`));
+    item.append(el("div", "b-text", e.text || ""));
+    box.append(item);
+  }
+}
+async function loadBee(force) {
+  if (beeLoading) return;
+  beeLoading = true;
+  try {
+    const r = await api("/api/bee");
+    beeDetailCache = r;
+    renderBeePanel(r);
+  } catch (e) {
+    const box = $("bee-panel");
+    box.innerHTML = "";
+    box.append(el("div", "empty-note", "网络错误: " + e));
+  } finally {
+    beeLoading = false;
+  }
+}
+function refreshBeeFromStatus(s) {
+  // 摘要没变化时不整段重拉；激活态有变化或面板还没明细时才拉 /api/bee
+  const b = s.bee || {};
+  const sig = JSON.stringify([b.active, b.paused, b.agents, b.running, b.escalations, b.board, b.correction_rounds]);
+  const changed = sig !== state._beeSig;
+  if (state.data) state.data.bee = b;
+  if (!changed) return;
+  state._beeSig = sig;
+  const panel = typeof $ === "function" ? $("bee-panel") : null;
+  if ((b.active || beeDetailCache) && panel && document.body.classList.contains("drawer-open")) loadBee();
+}
+async function beeControl(action, btn) {
+  const exec = async () => {
+    const r = await api("/api/bee/control", { action });
+    toast(r.ok ? (r.result || "完成") : (r.message || "操作失败"), !r.ok);
+    if (r.ok) { beeDetailCache = null; loadBee(true); fetchState(true); }
+  };
+  if (action === "cancel") twoTap(btn, exec);
+  else await exec();
+}
+function openBeeRuleModal(escd) {
+  const scrim = el("div", "modal-scrim");
+  const modal = el("div", "modal");
+  modal.style.maxWidth = "560px";
+  const head = el("div", "m-head");
+  head.append(el("span", "t", `裁决 ${escd.id}`));
+  const x = el("button", "x", "✕"); x.setAttribute("aria-label", "关闭弹窗"); x.onclick = () => closeModal(scrim); head.append(x);
+  const body = el("div", "m-body");
+  body.append(el("div", "st-note", escd.question || ""));
+  if (escd.context) body.append(el("div", "st-note", `上下文：${escd.context}`));
+  if (escd.user_answer) body.append(el("div", "st-note", `用户此前答复：${escd.user_answer}`));
+  if ((escd.options || []).length) {
+    const optBox = el("div", "st-note");
+    optBox.textContent = "候选：" + escd.options.map((o, i) => `${i + 1}. ${o.title}${o.description ? `（${o.description}）` : ""}`).join("；");
+    body.append(optBox);
+  }
+  const ta = stTextarea("", "写清最终裁决与理由；会直接送达上报智能体");
+  body.append(stRow("裁决内容", ta));
+  const actions = el("div", "st-actions");
+  const okBtn = el("button", "btn small primary", "提交裁决");
+  okBtn.onclick = async () => {
+    const answer = ta.value.trim();
+    if (!answer) { toast("裁决内容不能为空", true); return; }
+    okBtn.disabled = true;
+    try {
+      const r = await api("/api/bee/rule", { escalation_id: escd.id, answer });
+      toast(r.ok ? (r.result || "已裁决") : (r.message || "裁决失败"), !r.ok);
+      if (r.ok) { closeModal(scrim); beeDetailCache = null; loadBee(true); }
+    } catch (e) { toast("网络错误: " + e, true); }
+    okBtn.disabled = false;
+  };
+  const cancelBtn = el("button", "btn small", "取消");
+  cancelBtn.onclick = () => closeModal(scrim);
+  actions.append(okBtn, cancelBtn);
+  body.append(actions);
+  modal.append(head, body);
+  scrim.append(modal);
+  prepareModal(scrim, modal, `裁决 ${escd.id}`);
+  document.body.append(scrim);
+  scrim.onclick = e => { if (e.target === scrim) closeModal(scrim); };
 }
 
 async function loadWorkflows() {
@@ -3204,6 +3480,19 @@ document.querySelector(".d-body").addEventListener("click", async e => {
     if (act === "refresh-sessions") loadSessions();
     else if (act === "refresh-models") loadModels();
     else if (act === "refresh-workflows") loadWorkflows();
+    else if (act === "refresh-bee") loadBee(true);
+    else if (act === "bee-on" || act === "bee-pause" || act === "bee-continue" || act === "bee-cancel")
+      beeControl(act.replace("bee-", ""), btn);
+    else if (act === "bee-message-send") {
+      const panel = $("bee-panel");
+      const inp = panel && panel._beeMsgInput;
+      const text = inp ? inp.value.trim() : "";
+      if (!text) { toast("消息内容不能为空", true); return; }
+      const r = await api("/api/bee/message", { text });
+      toast(r.ok ? (r.result || "已发送") : (r.message || "发送失败"), !r.ok);
+      if (r.ok && inp) inp.value = "";
+      if (r.ok) { beeDetailCache = null; loadBee(true); }
+    }
     else if (act === "workflow-new") openWorkflowModal(null);
     else if (act === "refresh-agents") loadAgents();
     else if (act === "agent-new") openRoleModal(null);
@@ -3315,9 +3604,267 @@ setInterval(async () => {
     if (a.ok) syncAsks(a.asks || []);
   } catch (e) {}
 }, 5000);
+/* ================= 多实例：协调中心模式下的实例切换、总览与跨实例待处理 ================= */
+let CUR = null;
+let HUB = false;
+let instCache = [];
+let instNames = new Map();
+let viewEpoch = 0;
+let instFetching = null;
+let instTimer = null;
+let noInstTimer = null;
+let overviewRefreshTimer = null;
+const views = new Map();
+const HUB_ONLY = /^\/api\/(auth|login|logout|instances|pending|events|subscriptions|hub\/status)(\?|$)/;
+function iPath(path) {
+  if (!CUR || HUB_ONLY.test(path) || path.startsWith("/api/i/")) return path;
+  return "/api/i/" + encodeURIComponent(CUR) + path.slice(4);
+}
+function instState(x) {
+  if (!x.online) return "离线";
+  if (x.pending || x.asks) return "等待处理";
+  if (x.busy) return x.phase || x.status || "执行中";
+  return "空闲";
+}
+function instWait(x) { return x.online ? (x.pending || 0) + (x.asks || 0) : 0; }
+async function refreshInstances() {
+  if (!HUB || !AUTHED || instFetching) return instFetching;
+  instFetching = (async () => {
+    try {
+      const r = await api("/api/instances");
+      if (!r.ok) return;
+      instCache = r.instances || [];
+      instCache.forEach(x => { if (x.name) instNames.set(x.id, x.name); });
+      if (CUR && !instCache.some(x => x.id === CUR)) {
+        instCache.push({ id: CUR, name: instNames.get(CUR) || "当前实例", online: false });
+      }
+      renderInstances();
+    } catch (e) { /* 轮询失败忽略：下一轮重试 */ }
+    finally { instFetching = null; }
+  })();
+  return instFetching;
+}
+function scheduleInstances() {
+  clearTimeout(instTimer);
+  instTimer = setTimeout(refreshInstances, 300);
+}
+function renderInstances() {
+  if (!HUB) return;
+  const list = $("inst-list");
+  list.textContent = "";
+  let elsewhere = 0;
+  instCache.forEach(x => {
+    const wait = instWait(x);
+    if (x.id !== CUR) elsewhere += wait;
+    const b = el("button", "inst");
+    b.type = "button";
+    if (x.id === CUR) b.classList.add("cur");
+    if (x.busy) b.classList.add("busy");
+    if (wait) b.classList.add("wait");
+    if (!x.online) b.classList.add("off");
+    b.append(el("span", "dot"));
+    b.append(el("span", "inst-name", x.name || x.id));
+    if (x.pid) b.append(el("span", "inst-pid", `·${x.pid}`));
+    if (wait) b.append(el("span", "inst-badge", String(wait)));
+    b.title = `${x.name || x.id} · PID ${x.pid || "?"} · ${instState(x)}${x.workspace ? "\n" + x.workspace : ""}`;
+    b.disabled = !x.online;
+    b.setAttribute("aria-current", x.id === CUR ? "true" : "false");
+    b.onclick = () => { if (x.id !== CUR && x.online) switchInstance(x.id); };
+    list.append(b);
+  });
+  const more = $("inst-more");
+  more.textContent = elsewhere ? `总览 · ${elsewhere} 待处理` : "总览";
+  more.classList.toggle("alert", elsewhere > 0);
+}
+function saveView() {
+  if (!CUR) return;
+  views.set(CUR, { draft: input.value, scroll: logEl.scrollTop });
+}
+function resetView() {
+  liveDrop();
+  lastSig = "";
+  state.data = null;
+  state.phase = "";
+  state.statusText = "";
+  confirmQueue = [];
+  confirmActive = null;
+  confirmRenderSig = "";
+  askQueue = [];
+  askActive = null;
+  askRenderSig = "";
+  modelsCache = [];
+  cmdCache = null;
+  wfItemsCache = [];
+  wfRolesCache = [];
+  wfBuiltinCache = [];
+  beeDetailCache = null;
+  modelListExpanded = false;
+  clearInputCompletions();
+  logEl.textContent = "";
+  input.value = "";
+  input.style.height = "auto";
+  $("confirm-card").hidden = true;
+  $("ask-card").hidden = true;
+  $("stop").hidden = true;
+  $("queue-send").hidden = true;
+  $("retry-panel").hidden = true;
+}
+async function switchInstance(id) {
+  if (!HUB || !id || id === CUR) return;
+  saveView();
+  viewEpoch++;
+  CUR = id;
+  try { localStorage.setItem("rc_view", id); } catch (e) { /* 隐私模式等场景忽略 */ }
+  if (es) { es.close(); es = null; }
+  if (document.body.classList.contains("drawer-open")) closeDrawer();
+  document.querySelectorAll(".modal-scrim").forEach(closeModal);
+  resetView();
+  renderInstances();
+  await fetchState(true);
+  if (CUR !== id) return;
+  const v = views.get(id);
+  input.value = (v && v.draft) || "";
+  const active = document.querySelector(".d-tab.active");
+  if (active && desktopMQ.matches) activateTab(active.dataset.tab);
+  requestAnimationFrame(() => { logEl.scrollTop = v && v.scroll !== undefined ? v.scroll : logEl.scrollHeight; });
+  connect();
+}
+function onInstanceEvent(p) {
+  const item = instCache.find(x => x.id === p.id);
+  if (!item) { refreshInstances(); return; }
+  item.online = p.status !== "offline";
+  if (p.id === CUR) {
+    if (item.online) fetchState(true);
+    else { setConn("off", "实例已离线"); toast("当前实例已离线", true); }
+  }
+  renderInstances();
+}
+function onOtherEvent(from, p) {
+  if (p.t === "instance") { onInstanceEvent({ ...p, id: from }); return; }
+  const item = instCache.find(x => x.id === from);
+  if (!item) { refreshInstances(); return; }
+  if (p.t === "turn_start") item.busy = true;
+  if (p.t === "turn_end") { item.busy = false; toast(`${item.name} 已完成当前回合`); }
+  if (p.t === "confirm") { item.pending = (item.pending || 0) + 1; toast(`${item.name} 等待工具确认`); }
+  if (p.t === "ask") { item.asks = (item.asks || 0) + 1; toast(`${item.name} 等待回答提问`); }
+  renderInstances();
+  scheduleInstances();
+}
+function openOverview() {
+  const scrim = el("div", "modal-scrim");
+  const modal = el("div", "modal");
+  const head = el("div", "m-head");
+  head.append(el("span", "t", "实例总览"));
+  const x = el("button", "x", "✕");
+  x.setAttribute("aria-label", "关闭总览"); x.onclick = () => closeModal(scrim);
+  head.append(x);
+  const body = el("div", "m-body");
+  modal.append(head, body);
+  scrim.append(modal);
+  prepareModal(scrim, modal, "实例总览");
+  document.body.append(scrim);
+  scrim.onclick = e => { if (e.target === scrim) closeModal(scrim); };
+  const paint = async () => {
+    await refreshInstances();
+    if (!scrim.isConnected) return;
+    body.textContent = "";
+    const online = instCache.filter(i => i.online).length;
+    body.append(el("div", "ov-sec", `实例 · ${online} 在线`));
+    if (!instCache.length) body.append(el("div", "empty-note", "暂无实例"));
+    instCache.forEach(item => {
+      const row = el("div", "ov-row" + (item.id === CUR ? " cur" : ""));
+      const main = el("div", "ov-main");
+      main.append(el("div", "ov-name", (item.id === CUR ? "▸ " : "") + (item.name || item.id)));
+      if (item.pid) main.append(el("div", "ov-sub", `PID ${item.pid} · 启动 ${fmtTime(item.started_at)}`));
+      const shared = (item.shared_workspace || []).length;
+      main.append(el("div", "ov-sub",
+        (item.workspace || "") + (shared ? ` · 同工作区另有 ${shared} 个实例（按设计允许）` : "")));
+      const wait = instWait(item);
+      row.append(main, el("span", "ov-state" + (wait ? " wait" : item.busy ? " run" : ""), instState(item)));
+      if (item.id !== CUR && item.online) {
+        const go = el("button", "btn small", "进入");
+        go.onclick = e => { e.stopPropagation(); closeModal(scrim); switchInstance(item.id); };
+        row.append(go);
+        row.onclick = () => { closeModal(scrim); switchInstance(item.id); };
+      }
+      body.append(row);
+    });
+    const pend = await api("/api/pending");
+    if (!scrim.isConnected) return;
+    const confirms = (pend.pending || []).filter(c => c.instance !== CUR);
+    const asks = (pend.asks || []).filter(a => a.instance !== CUR);
+    body.append(el("div", "ov-sec", `其他实例待处理 · ${confirms.length + asks.length}`));
+    if (!confirms.length && !asks.length) body.append(el("div", "empty-note", "没有等待处理的请求"));
+    confirms.forEach(c => {
+      const card = el("div", "ov-item");
+      card.append(el("div", "ov-name", `${c.instance_name} · 工具 ${c.name || ""}`));
+      card.append(el("div", "ov-sub", c.description || ""));
+      const btns = el("div", "btns");
+      const allow = el("button", "btn small primary", "允许一次");
+      const deny = el("button", "btn small danger", "拒绝");
+      const act = async action => {
+        allow.disabled = true; deny.disabled = true;
+        let r;
+        try { r = await api(`/api/i/${encodeURIComponent(c.instance)}/confirm`, { id: c.id, action }); }
+        catch (e) { r = { ok: false, message: "网络错误" }; }
+        toast(r.ok ? (action === "deny" ? "已拒绝" : "已允许") : (r.message || "操作失败"), !r.ok);
+        paint();
+      };
+      allow.onclick = () => act("allow_once");
+      deny.onclick = () => act("deny");
+      btns.append(allow, deny);
+      card.append(btns);
+      body.append(card);
+    });
+    asks.forEach(a => {
+      const card = el("div", "ov-item");
+      card.append(el("div", "ov-name", `${a.instance_name} · 提问`));
+      card.append(el("div", "ov-sub", a.question || ""));
+      const btns = el("div", "btns");
+      const go = el("button", "btn small primary", "前往回答");
+      go.onclick = () => { closeModal(scrim); switchInstance(a.instance); };
+      btns.append(go);
+      card.append(btns);
+      body.append(card);
+    });
+  };
+  paint();
+  scrim._refreshTimer = setInterval(paint, 3000);
+}
+$("inst-more").onclick = () => { refreshInstances().then(openOverview); };
+setInterval(() => { if (HUB && AUTHED && !document.hidden) refreshInstances(); }, 3000);
+function showNoInstance() {
+  $("login-screen").hidden = true;
+  const b = $("banner");
+  b.hidden = false;
+  b.querySelector(".bad").textContent = "没有在线的 BAWCode 实例";
+  b.querySelectorAll("div")[1].textContent = "本机启动 BAWCode 后会自动接入，无需刷新。";
+  setConn("off", "无在线实例");
+  clearInterval(noInstTimer);
+  noInstTimer = setInterval(async () => {
+    const r = await api("/api/instances").catch(() => null);
+    if (r && r.ok && (r.instances || []).some(i => i.online)) { clearInterval(noInstTimer); location.reload(); }
+  }, 3000);
+}
+async function enterHub() {
+  let r;
+  try { r = await api("/api/instances"); } catch (e) { showBanner("无法连接到协调中心"); return; }
+  if (!r.ok) { showBanner("协调中心无响应"); return; }
+  instCache = r.instances || [];
+  const online = instCache.filter(i => i.online);
+  if (!online.length) { showNoInstance(); return; }
+  let last = null;
+  try { last = localStorage.getItem("rc_view"); } catch (e) { /* 无存储时取首个 */ }
+  CUR = online.some(i => i.id === last) ? last : online[0].id;
+  startWebUI();
+}
+function begin() {
+  if (HUB) enterHub(); else startWebUI();
+}
 function startWebUI() {
   $("login-screen").hidden = true;
   $("banner").hidden = true;
+  if (HUB) { $("inst-bar").hidden = false; renderInstances(); refreshInstances(); }
   loadHlCss();
   fetchState(true).then(connect);
   if (desktopMQ.matches) loadSessions();
@@ -3338,7 +3885,7 @@ $("login-card").addEventListener("submit", async event => {
     AUTHED = true;
     sessionStorage.setItem("rc_cred", CRED);
     $("login-password").value = "";
-    startWebUI();
+    begin();
   } catch (e) {
     $("login-error").textContent = "网络错误，请稍后重试";
   } finally {
@@ -3346,9 +3893,10 @@ $("login-card").addEventListener("submit", async event => {
   }
 });
 api("/api/auth").then(auth => {
+  HUB = !!auth.hub;
   if (auth.authed) {
     AUTHED = true;
-    startWebUI();
+    begin();
   } else {
     clearCredential();
     if (auth.password_required) showLogin("凭据无效或已过期，请输入访问密码");
