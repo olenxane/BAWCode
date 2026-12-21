@@ -1,3 +1,4 @@
 pyautogui>=0.9.54
 Pillow>=9.2
+comtypes>=1.4.0; sys_platform == "win32"
 # opencv-python 可选：locate 的 confidence 模糊匹配需要；未装时自动回退精确匹配

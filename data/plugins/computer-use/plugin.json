@@ -2,8 +2,8 @@
   "sdk_version": 1,
   "id": "computer-use",
   "name": "Computer Use",
-  "version": "0.1.0",
-  "description": "GUI 自动化：截图/点击/滚动/键入/按键/窗口管理（pyautogui 后端，截图随屏幕尺寸自适应缩放回注）",
+  "version": "0.2.0",
+  "description": "GUI 自动化：截图/点击/滚动/键入/按键/窗口管理，并提供可选 Windows UI Automation 结构化观测（pyautogui 后端，截图随屏幕尺寸自适应缩放回注）",
   "author": "BAWCode",
   "config": [
     {
@@ -11,7 +11,7 @@
       "type": "bool",
       "label": "动作后自动截图",
       "default": true,
-      "hint": "click/scroll/type/key/window_focus 执行后自动附一张新截图供模型确认效果"
+      "hint": "click/scroll/type/key/window_focus/uia_click/uia_invoke/uia_set_value 执行后自动附一张新截图供模型确认效果"
     },
     {
       "key": "screenshot_max_edge",

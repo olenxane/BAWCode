@@ -1,6 +1,7 @@
 
 
 from bawcode_sdk import PluginContext
+import json
 import threading
 import time
 from pathlib import Path
@@ -17,6 +18,16 @@ except ImportError as _e:  # 缺 pyautogui 等依赖时不注册，宿主占位�
     backend = None
     _IMPORT_ERROR = str(_e)
 
+_UIA_IMPORT_ERROR = "后端模块未加载"
+try:
+    from . import uia_backend
+except ImportError:
+    try:
+        import uia_backend
+    except ImportError as _e:
+        uia_backend = None
+        _UIA_IMPORT_ERROR = str(_e)
+
 _ctx = None  # setup() 注入；取消令牌经 ctx.cancelled 实时取（线程本地）
 
 _TOOL_NAME = "computer_use"
@@ -25,9 +36,15 @@ _PASTE_SLEEP = 0.3        # 粘贴后等待插入生效
 _WAIT_FOR_POLL = 0.25     # wait_for 轮询间隔
 
 # 输入类动作持 GUI 独占锁（防并行 Agent 互搅鼠标/剪贴板）；观测类动作豁免
-_MUTATING = {"click", "scroll", "type", "key", "window_focus", "drag", "hover"}
+_MUTATING = {
+    "click", "scroll", "type", "key", "window_focus", "drag", "hover",
+    "uia_invoke", "uia_set_value", "uia_click",
+}
 # 纯观测动作：注册表 safe_actions 放行，全模式免确认
-_SAFE_ACTIONS = ["screenshot", "window_list", "locate", "wait", "wait_for", "screen_info"]
+_SAFE_ACTIONS = [
+    "screenshot", "window_list", "locate", "wait", "wait_for", "screen_info",
+    "uia_find", "uia_tree",
+]
 
 _DESC = (
     "GUI automation on Windows (all monitors, virtual-screen coordinates). "
@@ -36,8 +53,11 @@ _DESC = (
     "key (key/combo, hold_ms for long-press), locate (find template image on screen, returns "
     "clickable coordinates), wait_for (poll until template image appears or a window title "
     "exists), window_list (windows with geometry), window_focus (activate by title; "
-    "ambiguous matches must be resolved via index), wait, screen_info (monitors/DPI/cursor "
-    "diagnostics). "
+    "ambiguous matches must be resolved via index), uia_find/uia_tree (read-only "
+    "Windows UI Automation element lookup/tree; pass window title or hwnd), "
+    "uia_invoke/uia_set_value (use a matching UIA element's native pattern), "
+    "uia_click (click a matching element at its UIA clickable point), wait, "
+    "screen_info (monitors/DPI/cursor diagnostics). "
     "Workflow: screenshot first, then act on what you see; after each state-changing action a "
     "fresh screenshot is attached automatically. Coordinate rule: x/y are PIXEL COORDINATES "
     "IN THE LATEST ATTACHED SCREENSHOT; the plugin rescales them to the real screen "
@@ -45,7 +65,7 @@ _DESC = (
     "any screenshot). locate returns coordinates in the same latest-screenshot space, usable "
     "directly in click. "
     "type: default pastes text via the clipboard (reliable under any input method/IME; the "
-    "full clipboard contents, in all formats, are snapshotted and restored afterwards1). "
+    "full clipboard contents, in all formats, are snapshotted and restored afterwards). "
     "method=keys types ASCII keystrokes directly as a fallback for targets that block "
     "Ctrl+V (non-ASCII text is rejected). "
     "key: single key (enter/esc/f5), combo (ctrl+s), optional hold_ms. Focus the target "
@@ -63,7 +83,8 @@ _SCHEMA = {
             "type": "string",
             "enum": [
                 "screenshot", "click", "scroll", "type", "key", "drag", "hover",
-                "locate", "wait_for", "window_list", "window_focus", "wait", "screen_info",
+                "locate", "wait_for", "window_list", "window_focus", "uia_find", "uia_tree",
+                "uia_invoke", "uia_set_value", "uia_click", "wait", "screen_info",
             ],
             "description": "动作名",
         },
@@ -74,7 +95,11 @@ _SCHEMA = {
                 "click={x,y,button?,clicks?}; drag={x,y,x2,y2,duration?,button?}; hover={x,y,duration?}; "
                 "scroll={dy,x?,y?}; type={text,method?:auto|paste|keys}; key={combo,hold_ms?}; "
                 "locate={image,region?{x,y,w,h},confidence?0-1}; wait_for={image|window,timeout?,region?}; "
-                "window_focus={title,index?,exact?}; wait={seconds}; window_list/screen_info 无参数"
+                "window_focus={title,index?,exact?}; uia_find={window?|hwnd?,query?{name|name_contains|control_type|automation_id|class_name},max_results?}; "
+                "uia_tree={window?|hwnd?,max_depth?,max_nodes?}; "
+                "uia_invoke={window?|hwnd?,query,index?}; uia_set_value={window?|hwnd?,query,value,index?}; "
+                "uia_click={window?|hwnd?,query,index?}; "
+                "wait={seconds}; window_list/screen_info 无参数"
             ),
         },
     },
@@ -556,6 +581,94 @@ def _act_window_focus(p: dict) -> tuple:
     return f"已激活窗口「{active}」。", None
 
 
+def _uia_backend_or_error():
+    if uia_backend is None:
+        raise RuntimeError(f"Windows UI Automation 后端不可用：{_UIA_IMPORT_ERROR}")
+    return uia_backend
+
+
+def _uia_target(p: dict) -> tuple:
+    hwnd = p.get("hwnd")
+    if hwnd is not None:
+        value = int(_num(hwnd, "hwnd"))
+        if value <= 0:
+            raise ValueError(f"hwnd 需要正整数，得到 {hwnd!r}")
+        return value, f"hwnd={value}"
+    title = str(p.get("window") or "").strip()
+    if not title:
+        raise ValueError("UIA 动作需要 window（窗口标题子串）或 hwnd")
+    match = _find_window({
+        "title": title,
+        "exact": p.get("exact"),
+        "index": p.get("window_index"),
+    })
+    return int(match["hwnd"]), f"窗口「{match['title']}」(hwnd={match['hwnd']})"
+
+
+def _uia_query(p: dict) -> dict:
+    query = p.get("query")
+    if query is None:
+        return {}
+    if not isinstance(query, dict):
+        raise ValueError("query 需要对象，字段可用 name/name_contains/control_type/automation_id/class_name")
+    return query
+
+
+def _uia_result(kind: str, target: str, hwnd: int, value) -> str:
+    payload = {"action": kind, "target": target, "hwnd": hwnd, kind: value}
+    return json.dumps(payload, ensure_ascii=False, indent=2)
+
+
+def _act_uia_find(p: dict) -> tuple:
+    module = _uia_backend_or_error()
+    hwnd, target = _uia_target(p)
+    query = _uia_query(p)
+    max_results = p.get("max_results", 20)
+    elements = module.cu_uia_find(hwnd, query=query, max_results=max_results)
+    return _uia_result("uia_find", target, hwnd, elements), None
+
+
+def _act_uia_tree(p: dict) -> tuple:
+    module = _uia_backend_or_error()
+    hwnd, target = _uia_target(p)
+    nodes = module.cu_uia_tree(
+        hwnd,
+        max_depth=p.get("max_depth", 2),
+        max_nodes=p.get("max_nodes", 200),
+    )
+    return _uia_result("uia_tree", target, hwnd, nodes), None
+
+
+def _act_uia_invoke(p: dict) -> tuple:
+    module = _uia_backend_or_error()
+    hwnd, target = _uia_target(p)
+    info = module.cu_uia_invoke(hwnd, query=_uia_query(p), index=p.get("index"))
+    return f"已调用 UIA Invoke：{target}\n{json.dumps(info, ensure_ascii=False, indent=2)}", None
+
+
+def _act_uia_click(p: dict) -> tuple:
+    module = _uia_backend_or_error()
+    hwnd, target = _uia_target(p)
+    info, x, y, source = module.cu_uia_click(hwnd, query=_uia_query(p), index=p.get("index"))
+    backend.cu_click(x, y)
+    detail = {"element": info, "click": {"x": x, "y": y, "source": source}}
+    return f"已点击 UIA 元素：{target}\n{json.dumps(detail, ensure_ascii=False, indent=2)}", None
+
+
+def _act_uia_set_value(p: dict) -> tuple:
+    if "value" not in p:
+        raise ValueError("uia_set_value 缺少 value")
+    module = _uia_backend_or_error()
+    hwnd, target = _uia_target(p)
+    info = module.cu_uia_set_value(
+        hwnd,
+        value=str(p.get("value")),
+        query=_uia_query(p),
+        index=p.get("index"),
+    )
+    return f"已通过 UIA ValuePattern 设置值：{target}\n{json.dumps(info, ensure_ascii=False, indent=2)}", None
+
+
 def _act_wait(p: dict) -> tuple:
     secs = _num(p.get("seconds"), "seconds") if p.get("seconds") is not None else 1.0
     secs = min(max(secs, 0.1), 10.0)
@@ -594,6 +707,11 @@ _DISPATCH = {
     "key": _act_key,
     "window_list": _act_window_list,
     "window_focus": _act_window_focus,
+    "uia_find": _act_uia_find,
+    "uia_tree": _act_uia_tree,
+    "uia_invoke": _act_uia_invoke,
+    "uia_set_value": _act_uia_set_value,
+    "uia_click": _act_uia_click,
     "wait": _act_wait,
     "screen_info": _act_screen_info,
 }
