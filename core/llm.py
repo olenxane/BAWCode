@@ -1,4 +1,5 @@
 # Agent 核心：LLM 调用、工具策略、token/余额
+import hashlib
 import json
 import http.client
 import re
@@ -827,7 +828,21 @@ class LLM:
 
     @staticmethod
     def _ensure_call_id(call_id: Any) -> str:
-        return call_id if call_id else f"call_{uuid.uuid4().hex[:12]}"
+        """
+        确保 tool_call_id 符合模型 API 约束（通常 ≤64 字符）。
+        BAWCode 内部 id 形如 call-{uuid}#{hex32}（74字符），直接发送会触发 400。
+        压缩策略确定性（同输入必同输出），保证 tool_call / tool_result 配对不错乱。
+        """
+        if not call_id:
+            return f"call_{uuid.uuid4().hex[:12]}"
+        s = str(call_id)
+        if len(s) <= 64:
+            return s
+        # 压缩：保留前缀 + sha1 摘要，输出长度固定 64
+        digest = hashlib.sha1(s.encode("utf-8")).hexdigest()  # 40 hex
+        # 64 - 40 - 1（连接符）= 23 字符前缀
+        prefix = s[:23]
+        return f"{prefix}#{digest}"
 
     @staticmethod
     def _map_api_messages(messages: List[dict]) -> List[dict]:
@@ -852,7 +867,8 @@ class LLM:
                 # DeepSeek：tool 消息必须携带 tool_call_id；缺 id 不降级为 system（会破坏配对）
                 tcid = m.get("tool_call_id")
                 if tcid:
-                    item["tool_call_id"] = tcid
+                    # 与 assistant 出站 tool_calls 同步压缩，保证配对
+                    item["tool_call_id"] = LLM._ensure_call_id(tcid)
                 else:
                     log.warn("丢弃无 tool_call_id 的 tool 消息: tool=%s", m.get("tool_name") or m.get("name") or "tool")
                     continue

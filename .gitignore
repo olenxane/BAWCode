@@ -39,3 +39,15 @@ data/temp_keyscan*.py
 data/workflows/runs/
 nw.png
 a.py
+data/plugins/nw-copy/
+data/skills/gdupt-lab-exam/
+data/skills/laowu-ppt/
+data/skills/skills-test-master/
+
+# Local runtime state, model weights and backups
+data/bee/
+data/plugin-data/voice-input/models/
+data/config.json.bak*
+data/memory.json.bak*
+/tmp5kweumws/
+/nul

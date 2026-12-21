@@ -1,0 +1,8 @@
+{
+  "include": ["core", "gui", "bawcode_sdk", "main.py"],
+  "exclude": ["develop", "super_test", "exam_work", "data", "新建文件夹"],
+  "pythonVersion": "3.10",
+  "typeCheckingMode": "basic",
+  "reportMissingImports": false,
+  "reportMissingModuleSource": false
+}
