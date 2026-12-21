@@ -19,6 +19,8 @@ SERVICE_METHODS = {
     "snapshots": ("list_turns", "snapshot_cfg", "trash_count", "undo"),
     "agents": ("list_records", "status_label", "roles_listing", "load_specs", "get_specs",
                "save_role", "delete_role", "agents_dir"),
+    "bee": ("is_active", "snapshot_for_ui", "activate", "set_paused", "shutdown_collaboration",
+            "get_state", "send_dm", "resolve_escalation"),
     "skills": ("get_loader",),
     "mcp": ("status_listing",),
     "models": ("make_model_name", "normalize_base_url"),
@@ -94,6 +96,7 @@ class HostServices:
     workflows: Service
     snapshots: Service
     agents: Service
+    bee: Service
     skills: Service
     mcp: Service
     models: Service

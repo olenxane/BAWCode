@@ -6,6 +6,7 @@ _MODULES = {
     "hooks": "hooks", "commands": "commands", "tools": "register",
     "sessions": "session_store", "files": "file", "plugins": "plugins",
     "workflows": "workflow", "snapshots": "snapshot", "agents": "subagent",
+    "bee": "bee",
     "skills": "skills", "mcp": "mcp", "models": "config", "policy": "policy",
     "settings": "settings_schema",
     "logging": "log",

@@ -68,6 +68,14 @@ _SUBAGENT_EXCLUDED_TOOLS = {
     # RAG 项目级开关写插件状态文件，属主会话语义；检索/重建对子代理开放
     "set_rag",
     "tool_search",
+    # 协作模式工具属 A/协作智能体编排面：普通子代理调用只会报"未激活"，占位稀释注意力
+    "bee_dispatch",
+    "bee_message",
+    "bee_post",
+    "bee_report_user",
+    "bee_rule",
+    "bee_query",
+    "bee_finish",
 }
 
 # 模式切换工具：主代理侧走回合内全局桥，子代理侧走任务线程桥（_task_scope 绑定）
@@ -826,6 +834,8 @@ def list_records(config, session) -> List[dict]:
 
 def _live(rt: dict, record_id: str) -> Optional[dict]:
     """取（或建）本子代理的直播槽；id 为空时退化为单个匿名槽"""
+    if getattr(rt.get("bee_state"), "detached", False):
+        return None
     app = rt.get("app")
     if app is None:
         return None
@@ -869,6 +879,8 @@ def _live_tool(rt: dict, record_id: str, line: str) -> None:
 
 
 def _live_clear(rt: dict, record_id: str) -> None:
+    if getattr(rt.get("bee_state"), "detached", False):
+        return
     app = rt.get("app")
     slots = getattr(app, "subagent_stream", None) if app is not None else None
     if isinstance(slots, dict):
@@ -999,7 +1011,9 @@ def _execute_one(rt: dict, call: dict, permission: str) -> dict:
 
     if name == _ELEVATION_TOOL:
         return _handle_elevation(rt, call)
-    if name in _SUBAGENT_EXCLUDED_TOOLS:
+    # 协作智能体（bee）复用本执行器但不受子代理排除面约束：bee 工具是它们的编排通道，
+    # 其工具面由 core/bee._tool_filter_for 在派发时收口
+    if name in _SUBAGENT_EXCLUDED_TOOLS and not rt.get("bee_state"):
         return _normalize_tool_msg(call, "该工具不对此子代理开放")
     if not register.has_tool(name):
         return _normalize_tool_msg(call, f"工具不存在: {name}")
@@ -1064,10 +1078,13 @@ def _build_summary(record: dict, final_text: str, cfg: dict, record_path: Option
     label = _STATUS_LABELS.get(status, status)
     body = (final_text or "").strip() or _last_assistant_text(record.get("messages") or [])
     cap = cfg["result_char_cap"]
+    is_bee = record.get("kind") == "bee"
+    query = 'bee_query(target="agent", ' if is_bee else 'query_subagent('
+    title = "协作智能体" if is_bee else "子代理"
     if len(body) > cap:
-        body = body[:cap] + f"\n…（超 {cap} 字截断，完整内容可 query_subagent 查看）"
+        body = body[:cap] + f"\n…（超 {cap} 字截断，完整内容可 {query.split('(')[0]} 查看）"
     parts = [
-        f"[子代理 #{record.get('id')} · {record.get('role')} · {label}"
+        f"[{title} #{record.get('id')} · {record.get('role')} · {label}"
         f" · {record.get('rounds', 0)}轮 · {record.get('tools_used', 0)}次工具]"
     ]
     if status == "error" and final_text:
@@ -1078,7 +1095,7 @@ def _build_summary(record: dict, final_text: str, cfg: dict, record_path: Option
     if arts:
         parts.append("产物:\n" + "\n".join(f"- {a}" for a in arts))
     pointer = f"完整轨迹已保存: {record_path}" if record_path else "完整轨迹保存失败（记录未落盘）"
-    parts.append(f"过程详情可用 query_subagent(id=\"{record.get('id')}\") 查询；{pointer}")
+    parts.append(f"过程详情可用 {query}id=\"{record.get('id')}\") 查询；{pointer}")
     return "\n".join(parts)
 
 

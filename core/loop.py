@@ -116,7 +116,7 @@ def drain_injections(turn: TurnContext) -> int:
     for item in pending:
         text = str(item.get("text") or "") if isinstance(item, dict) else str(item or "")
         snapshot_mod.add_task_message(text, source="background" if isinstance(item, dict) and item.get("background_call") else "inject")
-        is_notice = text.startswith("[子代理完成通知") or text.startswith("[工作流完成通知")
+        is_notice = text.startswith("[子代理完成通知") or text.startswith("[工作流完成通知") or text.startswith("[协作通知")
         # 工作流 Agent 节点的独立上下文里插话会随节点会话丢弃：并入显示会话（主会话/
         # 实例骨架），链路结束后主回合自然看到
         target = getattr(turn, "display_session", None) or turn.session
@@ -129,7 +129,14 @@ def drain_injections(turn: TurnContext) -> int:
     if pending:
         turn.io.status(f"新消息 {len(pending)} 条 · 并入当前回合")
         log.info("回合注入新消息: %d 条", len(pending))
-    return len(pending)
+    try:
+        from core import bee as bee_mod
+
+        bee_drained = bee_mod.drain_inbox_a(turn.session)
+    except Exception as exc:
+        log.debug("协作收件箱排水失败: %s", exc)
+        bee_drained = 0
+    return len(pending) + bee_drained
 
 
 def ensure_system_prompt(turn: TurnContext, files=None) -> None:
@@ -547,7 +554,17 @@ def run_direct(turn: TurnContext) -> str:
     if override > 0:
         max_rounds = override
     # 非工作流：主对话跟随激活（默认）模型，model=None 由 llm 解析为当前激活模型
-    result = tool_loop(turn, turn.system_prompt_text or None, max_rounds, model=None)
+    extra_system = turn.system_prompt_text or None
+    tool_filter = None
+    try:
+        from core import bee as bee_mod
+
+        if bee_mod.is_active(turn.session):
+            extra_system = (turn.system_prompt_text or "") + "\n\n" + bee_mod.PLANNER_PROMPT
+            tool_filter = bee_mod.planner_tool_filter
+    except Exception as exc:
+        log.debug("协作模式探测失败: %s", exc)
+    result = tool_loop(turn, extra_system, max_rounds, model=None, tool_filter=tool_filter)
     if result["status"] == "error":
         # 请求级失败：标记回合收尾整体回滚（main._agent_turn 消费），失败信息不留在上下文
         turn.turn_failed = True

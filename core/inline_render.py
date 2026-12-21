@@ -177,11 +177,26 @@ class InlineRenderer:
         session_id = str(getattr(getattr(app, "_tree_session", None), "session_id", "") or "")
         if not self._reprint and not self._history_intact(timeline, static, session_id):
             self._reprint = True
+
+        # 面板形态判定：协作激活且当前页非会话树时，live 区是面板本体而非流式尾部+footer。
+        # 面板模式下 commit 会话树历史毫无意义——它只会把面板挤到屏幕底部几行。
+        # 因此重印分两支：
+        #  - 会话树面板/非协作：RESET_SCREEN 后重印全部历史（Alt+E/T/O 展开语义）
+        #  - 协作面板：仅清屏重画面板本身（面板级界面跃迁，历史在 scrollback 自然沉淀）
+        bee_active = getattr(app, "_bee_view_active", None)
+        in_bee_panel = callable(bee_active) and bee_active() and not app._bee_on_chat_page()
         if self._reprint:
+            # RESET_SCREEN 即清可视区+清 scrollback+归位 (1,1)。ConPTY 下 \033[3J 常失效
+            # 导致 scrollback 旧帧残留——但可视区必然干净，且重印的内容重新占据 scrollback
             parts.append(RESET_SCREEN)
             self._reset_state()
             self._reprint = False
             self._last_live = None
+            if in_bee_panel:
+                # 面板模式：跳过重印历史——_committed 清零但马上又会推进，这里直接
+                # 把全部静态节点标记为已提交，避免它们被当 commit 印出来挤占面板空间
+                self._committed = len(static)
+                self._marks = [(m, message_sig(m)) for m in timeline]
         self._session_id = session_id
 
         commit = self._commit_static(static, width)
@@ -193,6 +208,25 @@ class InlineRenderer:
         others = [e for e in dynamic if e[0].id not in ("stream:thinking", "stream:content")]
         footer, _ = app._compose_footer(width, h)
         live = self._rows(think, width, cap=False) + stream_live + self._rows(others, width, cap=False) + footer
+        # 协作模式（/bee）面板组激活：非会话树面板 live 区整体替换为面板主体+footer；
+        # 会话树面板走正常增量渲染，但在 live 区顶部插入一行面板标签提示当前位置。
+        # 面板切换由 BeeView.on_page_flip 回调触发 request_reprint，整史重印冲刷旧面板残影
+        bee_active = getattr(app, "_bee_view_active", None)
+        if callable(bee_active) and bee_active():
+            panel = self._bee_live(width, h, footer)
+            if panel is not None:
+                live = panel
+            else:
+                # 会话树面板：live 第一行是面板标签（其余照旧）
+                try:
+                    from core import bee as bee_mod
+
+                    session = getattr(app, "_tree_session", None) or getattr(app, "session", None)
+                    snapshot = (bee_mod.snapshot_for_ui(session) or {}) if session is not None else {}
+                    header = app._bee_view_instance().compose_header_only(width, snapshot)
+                    live = [header] + live
+                except Exception:
+                    pass
         live = fit_live(live, h - 1)
 
         if not commit and not parts and live == self._last_live:
@@ -202,6 +236,32 @@ class InlineRenderer:
         self.out.flush()
         self._live_h = len(live)
         self._last_live = live
+
+    def _bee_live(self, width: int, h: int, footer: List[str]) -> Optional[List[str]]:
+        """协作面板 live 区：BeeView 分页主体 + footer（与 full 模式同一 BeeView 实例，
+        页内光标/滚动状态共享，两模式切换浏览位置不丢）。会话树面板返回 None 走正常渲染；
+        构图失败同样回退 None"""
+        app = self.app
+        try:
+            from core import bee as bee_mod
+
+            session = getattr(app, "_tree_session", None) or getattr(app, "session", None)
+            snapshot = (bee_mod.snapshot_for_ui(session) or {}) if session is not None else {}
+            streams = app.subagent_stream if isinstance(app.subagent_stream, dict) else {}
+            view = app._bee_view_instance()
+            body_h = max(4, h - 1 - len(footer))
+            body = view.compose(width, body_h, snapshot, streams)
+            if body is None:
+                return None  # 会话树面板：走 inline 正常增量渲染路径
+            return body + footer
+        except Exception as e:
+            try:
+                from core.log import get_logger
+
+                get_logger("ui").error("inline 协作视图构图失败: %s", e)
+            except Exception:
+                pass
+            return None
 
     def _timeline(self) -> List[dict]:
         app = self.app

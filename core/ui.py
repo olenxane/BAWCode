@@ -313,6 +313,9 @@ class TuiApp(SettingsPanelMixin, RenderMixin):
         self._conv_stash: Optional[dict] = None
         self.logo_enabled = True
         self.sessions_mode = False
+        # 协作模式（/bee）面板组：视图本身与按键解释在 core/bee_view.py，
+        # 此处只做帧循环转发；面板组激活即协作激活，不存在"退出视图"状态
+        self.bee_view = None  # core.bee_view.BeeView，bind_config 后惰性创建
         self.sessions_items: List[dict] = []
         self.sessions_index = 0
         self._sessions_scroll = 0
@@ -969,6 +972,83 @@ class TuiApp(SettingsPanelMixin, RenderMixin):
         self.submit_images = []
         return images
 
+    # ------------------------------------------------------------------
+    # 协作模式（/bee）视图：接线 core/bee_view.py 的 BeeView
+
+    def _bee_view_instance(self):
+        """惰性创建 BeeView（依赖主题色板就绪）；会话级单例，跨回合保留页态"""
+        if self.bee_view is None:
+            from core.bee_view import BeeView
+
+            self.bee_view = BeeView(self)
+            # 面板切换是界面级跃迁：inline 模式必须整史重印才能冲掉旧面板残影。
+            # 延迟查 _inline——渲染模式切换会重建 InlineRenderer，绑死旧实例会失效
+            def _reprint_on_flip():
+                inline = getattr(self, "_inline", None)
+                if inline is not None:
+                    inline.request_reprint()
+
+            self.bee_view.on_page_flip = _reprint_on_flip
+        return self.bee_view
+
+    def _bee_active_session(self):
+        """协作激活中的会话对象；未激活返回 None。
+        TuiApp 不持 session 属性——refresh_from_session 时存于 _tree_session"""
+        session = getattr(self, "_tree_session", None) or getattr(self, "session", None)
+        if session is None:
+            return None
+        try:
+            from core import bee as bee_mod
+
+            return session if bee_mod.is_active(session) else None
+        except Exception:
+            return None
+
+    def _bee_view_active(self) -> bool:
+        """协作面板组激活：协作激活即显示（含会话树面板在内）。没有"退出视图"概念——
+        退出协作模式只能在会话树面板输入 /bee 命令"""
+        return self._bee_active_session() is not None
+
+    def _bee_on_chat_page(self) -> bool:
+        """当前面板是否为会话树面板"""
+        if self.bee_view is None:
+            return True
+        from core.bee_view import PAGE_CHAT
+
+        return self.bee_view.page == PAGE_CHAT
+
+    def _bee_dispatch_key(self, kind: str, value: Any) -> Optional[str]:
+        session = self._bee_active_session()
+        if session is None:
+            return None
+        try:
+            from core import bee as bee_mod
+
+            snapshot = bee_mod.snapshot_for_ui(session) or {}
+        except Exception:
+            snapshot = {}
+        return self._bee_view_instance().handle_key(kind, value, snapshot)
+
+    def bee_reset_view(self) -> None:
+        """协作激活/恢复时复位到会话树面板（用户主界面），并确保实例存在"""
+        view = self._bee_view_instance()
+        from core.bee_view import PAGE_CHAT
+
+        view.page = PAGE_CHAT
+
+    def _bee_toggle_pause(self) -> None:
+        session = self._bee_active_session()
+        if session is None:
+            return
+        try:
+            from core import bee as bee_mod
+
+            paused = not bool((bee_mod.snapshot_for_ui(session) or {}).get("paused"))
+            bee_mod.set_paused(getattr(self, "config", None), session, paused)
+            self.status = "协作已暂停" if paused else "协作已恢复"
+        except Exception as e:
+            log.warn("协作暂停切换失败: %s", e)
+
     def _submit_line(self) -> str:
         """提交输入框内容：展开粘贴占位、记录历史、清空缓冲，返回提交行"""
         line = self._buf_text()
@@ -998,6 +1078,23 @@ class TuiApp(SettingsPanelMixin, RenderMixin):
             return None
         self._sync_keymap()
         ctx = self._ui_context()
+        # 协作视图激活期间：先把浏览类按键交给 BeeView 解释（PgUp/Down 翻页、
+        # F8 退出、F9 暂停、方向键移动光标等）；返回 None 表示视图不消费，继续常规分发。
+        # 输入类按键（char/paste/submit 文本提交）不走视图：输入语义不变，仍是与 A 对话；
+        # 弹窗/确认面板期间同样不拦截（输入焦点在弹窗上）。
+        if (
+            self._bee_view_active()
+            and not self._dialog_active
+            and not (self.confirm_mode or self.ask_mode)
+            and kind not in ("char", "paste", "newline")
+            and not (kind == "submit" and self.focus == "input")
+        ):
+            action = self._bee_dispatch_key(kind, value)
+            if action is not None:
+                if action == "toggle_pause":
+                    self._bee_toggle_pause()
+                self.render()
+                return None
         # 模式切换始终优先
         if kind == "mode_switch" or self._is_mode_switch(kind, value):
             mode = self.cycle_mode()

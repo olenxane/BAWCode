@@ -1684,9 +1684,11 @@ class RenderMixin(UiState):
                     default_expanded=False,
                     detail="",
                 )
-            _parent().children.append(node)
+            if node is not None:
+                _parent().children.append(node)
             for extra in pending_extra:
-                _parent().children.append(extra)
+                if extra is not None:
+                    _parent().children.append(extra)
 
         # 旧会话没有计划快照时，将当前状态锚定到最近一轮而非任务根尾部。
         fallback_parent = current_turn or task_node
@@ -1945,12 +1947,25 @@ class RenderMixin(UiState):
             ui_nodes = hooks_mod.collect_hook("ui_tree_nodes", payload)
         except Exception:
             ui_nodes = []
+        def _valid_tree_node(node: TreeNode) -> Optional[TreeNode]:
+            if not isinstance(node, TreeNode):
+                return None
+            node.children = [
+                child
+                for child in (node.children or [])
+                if isinstance(child, TreeNode)
+            ]
+            for child in node.children:
+                _valid_tree_node(child)
+            return node
+
         self._ui_tree_snapshot = []
         for result in ui_nodes:
             items = result if isinstance(result, (list, tuple)) else [result]
             for item in items:
-                if isinstance(item, TreeNode):
-                    self._ui_tree_snapshot.append(item)
+                node = _valid_tree_node(item)
+                if node is not None:
+                    self._ui_tree_snapshot.append(node)
         def _node_sig(nodes):
             return tuple(
                 (node.id, node.label, node.kind, node.summary, node.detail, _node_sig(node.children))
@@ -2442,9 +2457,27 @@ class RenderMixin(UiState):
         self._row_meta["tree_h"] = tree_h
         tree_focus = self.focus == "tree"
 
+        # 协作模式（/bee）激活：面板组接管会话区。非会话树面板整体替换为编排界面；
+        # 会话树面板走原始渲染但在顶部插入一行面板标签提示当前位置与可切换页
+        bee_active = getattr(self, "_bee_view_active", None) is not None and self._bee_view_active()
+        on_chat = bee_active and getattr(self, "_bee_on_chat_page", lambda: True)()
+        if bee_active and not on_chat:
+            return self._compose_bee(w, h, tree_h, footer)
+
         lines = []
         # 会话
-        lines.append(self.C_HL + _pad(_clip(" 会话", w), w) + self.RESET if tree_focus else self.c("title") + "会话" + self.RESET)
+        if on_chat:
+            # 协作会话树面板：标题行替换为面板标签行（①会话高亮，其余页签提示可切换）
+            try:
+                from core import bee as bee_mod
+
+                session = getattr(self, "_tree_session", None) or getattr(self, "session", None)
+                snapshot = (bee_mod.snapshot_for_ui(session) or {}) if session is not None else {}
+                lines.append(self._bee_view_instance().compose_header_only(w, snapshot))
+            except Exception:
+                lines.append(self.c("title") + "会话" + self.RESET)
+        else:
+            lines.append(self.C_HL + _pad(_clip(" 会话", w), w) + self.RESET if tree_focus else self.c("title") + "会话" + self.RESET)
         # 空会话：Logo 占位会话区；有内容后切回树
         if self._show_splash_logo():
             body = self._compose_logo_body(w, tree_h)
@@ -2509,6 +2542,44 @@ class RenderMixin(UiState):
             input_start = max(0, h - input_zone_h - 5)
         self._row_meta["input_start"] = input_start
         self._row_meta["input_h"] = input_zone_h
+        return lines[:h]
+
+    def _compose_bee(self, w: int, h: int, tree_h: int, footer: List[str]) -> List[str]:
+        """协作区构图：标题行 + BeeView 分页主体 + footer。渲染侧零锁——快照与直播槽
+        均为只读拷贝（snapshot_for_ui 锁内深拷贝、subagent_stream 单写者槽）"""
+        from core import bee as bee_mod
+
+        lines: List[str] = []
+        session = getattr(self, "_tree_session", None) or getattr(self, "session", None)
+        snapshot = (bee_mod.snapshot_for_ui(session) or {}) if session is not None else {}
+        streams = self.subagent_stream if isinstance(self.subagent_stream, dict) else {}
+        try:
+            body = self._bee_view_instance().compose(w, tree_h, snapshot, streams)
+        except Exception as e:
+            log.error("协作视图构图失败: %s", e)
+            body = None
+        if body is None:
+            # 会话树面板走到这里属于调用方误判；保底渲染提示行避免整屏空白
+            body = [self.c("dim") + "（会话树面板由主渲染路径绘制）" + self.RESET]
+        # BeeView.compose 已含页头（①编排②信息板…标签行）并按 tree_h 补齐行数，
+        # 此处直接拼接 footer，总行数对齐 h-1（末行留状态栏余量由 footer 自控）
+        lines.extend(body[:tree_h])
+        lines.extend(footer)
+        if len(lines) > h:
+            lines = lines[: h - 1] + lines[-1:]
+        while len(lines) < h:
+            lines.append(" ")
+        # 输入框行号元数据照常回填（鼠标右键粘贴判定依赖）
+        input_zone_h = self._row_meta.get("input_h", 1)
+        input_start = max(0, h - input_zone_h - 5)
+        for i, ln in enumerate(lines):
+            plain = _ANSI_RE.sub("", ln)
+            if plain.startswith("→"):
+                self._row_meta["info"] = i
+                input_start = max(0, i - input_zone_h - 1)
+                break
+        self._row_meta["input_start"] = input_start
+        self._row_meta["scrollbar_on"] = 0
         return lines[:h]
 
     def _compose_footer(self, w: int, h: int) -> Tuple[List[str], int]:

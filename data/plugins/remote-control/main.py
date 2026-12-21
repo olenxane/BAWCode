@@ -1008,6 +1008,19 @@ def setup(ctx: PluginContext):
         if callable(discard):
             discard()
 
+    def _switch_session(session, data=None):
+        switch = getattr(_runner(), "switch_session", None)
+        if callable(switch):
+            ok, msg = switch(data)
+            return None if ok else {"ok": False, "message": msg}
+        _discard_pending_turn()
+        session.save_session()
+        if data is None:
+            session.start_new_session()
+        else:
+            session.switch_to(data)
+        return None
+
     @_idle_operation
     def _op_session_new() -> dict:
         err = _session_op_guard()
@@ -1016,9 +1029,9 @@ def setup(ctx: PluginContext):
         session, err = _require_session()
         if err:
             return err
-        _discard_pending_turn()
-        session.save_session()
-        session.start_new_session()
+        err = _switch_session(session)
+        if err:
+            return err
         app = _app()
         if app is not None:
             app.task = ""
@@ -1097,9 +1110,9 @@ def setup(ctx: PluginContext):
         data = ctx.host.sessions.load_session_data(directory, sid)
         if not data:
             return {"ok": False, "message": f"会话加载失败: {sid}"}
-        _discard_pending_turn()
-        session.save_session()
-        session.switch_to(data)
+        err = _switch_session(session, data)
+        if err:
+            return err
         app = _app()
         if app is not None:
             app._tree_follow_tail = True  # 切换后贴底显示恢复的消息

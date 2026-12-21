@@ -605,8 +605,10 @@ class Memory:
 
     def add_message(self, role: str, content: str, **extra) -> dict:
         """追加一条消息，extra 可含 type/tool_name/tool_call_id/tool_calls"""
-        is_first_user_message = role == "user" and not any(
-            item.get("role") == "user" for item in self.messages
+        # 注入消息（协作收件箱/后台通知回填）不参与标题派生，也不算"第一条用户消息"：
+        # 否则标题会被 [协作通知/信息板] 类噪音占掉，且真实首条输入再无机会派生标题
+        is_first_user_message = role == "user" and not extra.get("injected") and not any(
+            item.get("role") == "user" and not item.get("injected") for item in self.messages
         )
         if is_first_user_message and not self.session_title:
             if isinstance(content, str):
@@ -1621,7 +1623,9 @@ class Memory:
             if message.get("role") != "tool" or index in skip_indexes:
                 continue
             call = calls.get(str(message.get("tool_call_id") or ""))
-            args = call.get("arguments") if call else None
+            if call is None:
+                continue
+            args = call.get("arguments")
             if not isinstance(args, dict) or call.get("args_compacted"):
                 continue
             big = [v for v in args.values() if isinstance(v, str) and len(v) >= min_chars]

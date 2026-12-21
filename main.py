@@ -319,12 +319,16 @@ def _register_commands(llm: LLM, session, config: Config, app) -> None:
             return True
         runner = getattr(ctx["app"], "agent_runner", None)
         if runner is not None:
-            runner.discard_pending_turn()
-        sess.save_session()
-        sess.switch_to(data)
-        # 待命工作流绑定的是旧会话的任务语境：换会话必须清，否则新会话首条消息被劫持
-        sess.pending_workflow = ""
-        sess.pending_workflow_data = None
+            ok, msg = runner.switch_session(data)
+            if msg:
+                _echo(ctx, msg)
+            if not ok:
+                return True
+        else:
+            sess.save_session()
+            sess.switch_to(data)
+            sess.pending_workflow = ""
+            sess.pending_workflow_data = None
         ctx["app"]._tree_follow_tail = True  # 切换后贴底显示恢复的消息
         ctx["app"].status = f"已切换: {memory_mod.Memory._clip_title(sess.session_title or sess.session_id)}"
         return True
@@ -334,11 +338,15 @@ def _register_commands(llm: LLM, session, config: Config, app) -> None:
         sess = ctx["session"]
         runner = getattr(ctx["app"], "agent_runner", None)
         if runner is not None:
-            runner.discard_pending_turn()
-        sess.save_session()
-        sess.start_new_session()
-        sess.pending_workflow = ""
-        sess.pending_workflow_data = None
+            ok, msg = runner.switch_session()
+            if not ok:
+                _echo(ctx, msg)
+                return True
+        else:
+            sess.save_session()
+            sess.start_new_session()
+            sess.pending_workflow = ""
+            sess.pending_workflow_data = None
         ctx["app"].task = ""
         ctx["app"].status = "新会话已开启"
         return True
@@ -526,6 +534,65 @@ def _register_commands(llm: LLM, session, config: Config, app) -> None:
         )
         _echo(ctx, "\n".join(lines))
         return True
+
+    @commands.register("/bee", hint="多智能体协作模式 · on/pause/continue/cancel/exit/status", usage="/bee <on|pause|continue|cancel|exit|status>", source="builtin")
+    def _bee(ctx, args):
+        from core import bee as bee_mod
+
+        sess = ctx["session"]
+        sub = (args or "").strip().lower()
+        if sub in ("", "status"):
+            _echo(ctx, bee_mod.status_text(ctx["config"], sess))
+            return True
+        if sub == "on":
+            runner = getattr(ctx["app"], "agent_runner", None)
+            if runner is not None and runner.busy:
+                _echo(ctx, "回合进行中：请先停止后再开启协作模式")
+                return True
+            ok, err = bee_mod.activate(ctx["config"], sess)
+            if not ok:
+                _echo(ctx, err)
+                return True
+            _echo(
+                ctx,
+                "协作模式已开启：你是用户，下一条消息将直接交给规划智能体 A 拆解编排。\n"
+                "- A 派发指导智能体后休眠，智能体完成/收到上报或消息时自动唤醒\n"
+                "- /bee pause 冻结全部智能体 · /bee continue 恢复 · /bee cancel 终止并退出 · /bee status 查看名册",
+            )
+            ctx["app"].status = "协作模式进行中"
+            enter = getattr(ctx["app"], "bee_reset_view", None)
+            if callable(enter):
+                enter()
+            return True
+        if sub == "pause":
+            ok, err = bee_mod.set_paused(ctx["config"], sess, True)
+            _echo(ctx, err if not ok else "协作已暂停：全部智能体冻结在各自轮次边界（/bee continue 恢复）")
+            return True
+        if sub == "continue":
+            ok, err = bee_mod.set_paused(ctx["config"], sess, False)
+            _echo(ctx, err if not ok else "协作已恢复")
+            return True
+        if sub in ("cancel", "exit"):
+            st = bee_mod.get_state(sess)
+            if st is None or not st.active:
+                _echo(ctx, "协作模式未激活")
+                return True
+            count = bee_mod.shutdown_collaboration(ctx["config"], st, reason=sub)
+            _echo(ctx, f"协作模式已退出：{count} 个智能体已取消；各自记录保留在 data/bee/<项目>/<会话>/agents 可查询")
+            ctx["app"].status = "协作已终止"
+            return True
+        _echo(ctx, "用法: /bee on|pause|continue|cancel|exit|status")
+        return True
+
+    def _complete_bee(config, arg):
+        rows = [
+            ("on", "开启协作模式"), ("pause", "冻结全部智能体"), ("continue", "恢复协作"),
+            ("cancel", "终止并退出"), ("exit", "终止并退出"), ("status", "查看名册与状态"),
+        ]
+        items = [{"name": f"/bee {w}", "hint": h, "source": "arg", "callable": True} for w, h in rows]
+        return commands._filter_arg_items(items, arg)
+
+    commands.register_arg_completer("/bee", _complete_bee)
 
     @commands.register(
         "/skill", hint="技能系统 · 列表/查看/重载/生成", usage="/skill [名称|reload|summon [global|project]]", source="builtin"
@@ -1466,15 +1533,17 @@ def _agent_turn_impl(llm: LLM, session, user_text: str, app, runner=None) -> Non
     # 粘贴附图（输入框占位符=图片路径，提交时入队）：与正文一并落为多模态数组；
     # 非视觉模型不编码图片块（路径作为普通文本保留在正文里）
     pending = getattr(runner, "turn_images", None) if runner is not None else None
+    is_background = bool(getattr(runner, "_active_is_background_call", False))
     if pending and getattr(llm.config, "supports_vision", True):
         parts, notes = memory_mod.build_image_parts(pending)
-        content: list = [{"type": "text", "text": expanded_user_text}]
+        content = [{"type": "text", "text": expanded_user_text}]
         if notes:
             content[0]["text"] += "\n[图片说明] " + "；".join(notes)
         content.extend(parts)
-        session.add_message("user", content, type="task", file_refs=file_refs)
     else:
-        session.add_message("user", expanded_user_text, type="task", file_refs=file_refs)
+        content = expanded_user_text
+    extra = {"injected": True} if is_background else {}
+    session.add_message("user", content, type="task", file_refs=file_refs, **extra)
     # 回合快照：绑定上下文 + 轻量清单对账基线（写入工具经 capture_before 留底）；
     # msg_index=本回合用户消息绝对序号，树模式 Ctrl+Z 按它联动文件回滚
     snapshot_mod.begin_turn(
@@ -1536,7 +1605,14 @@ def _agent_turn_impl(llm: LLM, session, user_text: str, app, runner=None) -> Non
         wf_name = str(getattr(session, "pending_workflow", "") or "").strip()
         wf_def = getattr(session, "pending_workflow_data", None)
         # 后台完成通知自动开的回合不消费待命（通知文本不该当作工作流任务跑）
-        is_notification = user_text.startswith("[子代理完成通知") or user_text.startswith("[工作流完成通知")
+        is_notification = is_background or user_text.startswith(("[子代理完成通知", "[工作流完成通知", "[协作通知"))
+        from core import bee as bee_mod
+
+        if bee_mod.is_active(session) and (wf_name or isinstance(wf_def, dict)):
+            session.pending_workflow = ""
+            session.pending_workflow_data = None
+            session.add_message("system", "协作模式进行中：待命工作流已取消（与协作编排互斥）。", type="help")
+            wf_name, wf_def = "", None
         if (wf_name or isinstance(wf_def, dict)) and not is_notification:
             session.pending_workflow = ""  # 一次性消费：待命工作流只跑一轮
             session.pending_workflow_data = None
@@ -1611,6 +1687,39 @@ class _AgentRunner:
         # （远程 /new → discard_pending_turn、/clear → clear_session_when_idle）
         self._lock = threading.RLock()
         self._thread: Optional[threading.Thread] = None
+
+    def switch_session(self, data=None):
+        """终端及远程共用：与通知入队互斥，先冻结原协作再旋转会话。"""
+        from core import bee
+
+        with self._lock:
+            sess = self.session
+            if self.busy or not bee.detach_session(sess, self.app):
+                return False, "当前回合或协作工具正在执行，请稍后再切换会话"
+            try:
+                self.discard_pending_turn()
+                sess.save_session()
+                if data is None:
+                    sess.start_new_session()
+                else:
+                    sess.switch_to(data)
+                sess.pending_workflow = ""
+                sess.pending_workflow_data = None
+            finally:
+                # 切换失败且仍在原会话时也必须解冻。
+                restored = bee.recover(
+                    self.config, sess, app=self.app, runner=self,
+                    confirm_bridge=lambda llm, call, cancel: _handle_tool_confirm(llm, self.app, sess, call, cancel),
+                    mode_bridge=lambda payload, cancel: _handle_mode_switch(self.app, self.config, payload, cancel),
+                )
+            if bee.is_active(sess):
+                reset = getattr(self.app, "bee_reset_view", None)
+                if callable(reset):
+                    reset()
+                if bee.get_state(sess).paused:
+                    return True, "协作模式已恢复，保留手动暂停状态"
+                return True, f"协作模式已恢复：{restored} 个智能体续跑"
+            return True, ""
 
     def run_when_idle(self, callback):
         """与提交仲裁共用锁，空闲时执行会话修改；锁可重入，回调内可再调本类原子方法。"""
@@ -2035,6 +2144,12 @@ class _AgentRunner:
 
     def cancel_and_join(self, timeout: float = 3.0) -> None:
         """退出时中止主请求，并取消/限时等待当前进程内的后台子代理。"""
+        try:
+            from core import bee as bee_mod
+
+            bee_mod.shutdown_all(timeout=max(0.0, timeout * 0.5))
+        except Exception as exc:
+            log.error("协作智能体退出收尾失败: %r", exc)
         subagent_mod.stop_all_tasks(timeout=max(0.0, timeout * 0.5))
         self.llm.cancel()
         with self._lock:
