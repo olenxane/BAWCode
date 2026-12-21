@@ -1,0 +1,102 @@
+{
+  "sdk_version": 1,
+  "id": "voice-input",
+  "name": "语音输入",
+  "version": "0.1.0",
+  "description": "伪流式语音输入：Ctrl+R 启停监听会话，VAD 自动切段并发识别，文本按段序 append 到输入框末尾；DeepSeek 云端优先，失败回退 sherpa-onnx 本地",
+  "author": "BAWCode",
+  "entry": "main.py",
+  "config": [
+    {
+      "key": "deepseek_api_key",
+      "type": "str",
+      "default": "",
+      "label": "DeepSeek API Key",
+      "hint": "仅用于语音转写（/v1/tools/asr）；与 LLM provider 解耦，需 https://platform.deepseek.com 申请"
+    },
+    {
+      "key": "deepseek_base_url",
+      "type": "str",
+      "default": "https://api.deepseek.com/v1",
+      "label": "DeepSeek Base URL",
+      "hint": "默认官方地址；代理可改"
+    },
+    {
+      "key": "hotkey",
+      "type": "str",
+      "default": "ctrl+r",
+      "label": "触发快捷键",
+      "hint": "应用内快捷键（BAWCode 聚焦时生效）；留空禁用"
+    },
+    {
+      "key": "cloud_timeout_sec",
+      "type": "int",
+      "default": 8,
+      "label": "云端识别超时（秒）",
+      "hint": "超时或失败自动回退本地识别"
+    },
+    {
+      "key": "vad_energy_threshold",
+      "type": "float",
+      "default": 0.02,
+      "label": "VAD 能量阈值",
+      "hint": "RMS 0-1；越大越不容易触发人声。环境吵闹调大"
+    },
+    {
+      "key": "vad_silence_ms",
+      "type": "int",
+      "default": 600,
+      "label": "VAD 静音切段时长（毫秒）",
+      "hint": "静音持续此时长触发切段；300-1000 通常合适"
+    },
+    {
+      "key": "vad_max_segment_sec",
+      "type": "int",
+      "default": 30,
+      "label": "单段最长时长（秒）",
+      "hint": "到达强制切；DeepSeek 硬顶 120 秒，建议 20-30"
+    },
+    {
+      "key": "cloud_concurrency",
+      "type": "int",
+      "default": 3,
+      "label": "云端并发识别数",
+      "hint": "DeepSeek 账号上限 50，但并发高会增加重排等待"
+    },
+    {
+      "key": "insert_fail_marker",
+      "type": "bool",
+      "default": false,
+      "label": "失败段插入占位符",
+      "hint": "开启后识别失败的段插入 [识别失败] 占位；默认静默跳过"
+    },
+    {
+      "key": "sample_rate",
+      "type": "int",
+      "default": 16000,
+      "label": "录音采样率",
+      "hint": "DeepSeek 支持 8000/16000/22050/24000/32000/44100/48000 Hz"
+    },
+    {
+      "key": "local_enabled",
+      "type": "bool",
+      "default": true,
+      "label": "启用本地兜底",
+      "hint": "云端失败/超时自动用 sherpa-onnx + SenseVoice 本地识别"
+    },
+    {
+      "key": "local_model",
+      "type": "str",
+      "default": "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17",
+      "label": "本地模型名",
+      "hint": "首次使用时自动下载到全局插件数据目录"
+    },
+    {
+      "key": "fallback_notify",
+      "type": "bool",
+      "default": true,
+      "label": "回退时提示",
+      "hint": "云端识别失败切换本地时发送系统通知"
+    }
+  ]
+}

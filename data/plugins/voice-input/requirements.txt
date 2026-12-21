@@ -1,0 +1,4 @@
+sounddevice>=0.5
+sherpa-onnx>=2.0
+requests>=2.31
+numpy
