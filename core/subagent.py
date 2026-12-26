@@ -973,7 +973,7 @@ def _handle_elevation(rt: dict, call: dict) -> dict:
     if tool in _SUBAGENT_EXCLUDED_TOOLS or tool == _ELEVATION_TOOL:
         return _normalize_tool_msg(call, f"该工具不对此子代理开放: {tool}")
     if not register.has_tool(tool):
-        return _normalize_tool_msg(call, f"工具不存在: {tool}")
+        return _normalize_tool_msg(call, register.unknown_tool_message(tool))
     target = {"id": f"call_{uuid.uuid4().hex[:12]}", "name": tool, "arguments": target_args, "type": "function"}
     mode = _current_mode(rt)
     log.info("子代理提权请求: %s mode=%s 理由=%s", tool, mode, reason or "（无）")
@@ -1016,7 +1016,7 @@ def _execute_one(rt: dict, call: dict, permission: str) -> dict:
     if name in _SUBAGENT_EXCLUDED_TOOLS and not rt.get("bee_state"):
         return _normalize_tool_msg(call, "该工具不对此子代理开放")
     if not register.has_tool(name):
-        return _normalize_tool_msg(call, f"工具不存在: {name}")
+        return _normalize_tool_msg(call, register.unknown_tool_message(name))
 
     action, reason = policy.evaluate(name, args, permission)
     if action == policy.ALLOW:
@@ -1293,8 +1293,12 @@ def _run_loop(rt: dict, record: dict, messages: List[dict], tool_defs: List[dict
             for call in norm_calls:
                 if call not in processed:
                     messages.append(_normalize_tool_msg(call, "工具执行被中断，未获得结果"))
-        # 空转计数：本轮结果喂入计数器，重复才计，整轮全新清零
-        spin.feed(round_results)
+        # 空转计数：本轮结果喂入计数器，重复才计，整轮全新清零；
+        # 重复调用早期提醒只在尾部追加，不改历史
+        for reminder in spin.feed(round_results, norm_calls):
+            messages.append(
+                {"role": "user", "content": reminder, "type": "repeat_reminder", "injected": True}
+            )
         # 每轮落盘：崩溃/中断时记录可恢复
         _save_record(directory, record)
     # 不可达出口：轮次终止统一在循环内返回

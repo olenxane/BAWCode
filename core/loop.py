@@ -506,7 +506,12 @@ def tool_loop(turn: TurnContext, extra_system: Optional[str], max_rounds: int, m
                         # 确认桥负责确认后的取消门禁与执行，返回工具结果
                         result = io.tool_confirm(call)
                 else:
-                    result = {"content": policy.default_reject_message(reason)}
+                    # DENY 目前只有未知工具一种：reason 本身即自纠反馈，不包「用户拒绝」前缀
+                    result = {
+                        "content": reason
+                        if reason.startswith("工具不存在")
+                        else policy.default_reject_message(reason)
+                    }
                 msg = session.add_tool_result(call, result["content"], result.get("images"), result.get("audios"))
                 registered += 1
                 if msg:
@@ -520,8 +525,10 @@ def tool_loop(turn: TurnContext, extra_system: Optional[str], max_rounds: int, m
             for call in tool_calls[registered:]:
                 session.add_tool_result(call, "[回合中断，该调用未获得结果]")
 
-        # 空转计数：本轮结果喂入计数器
-        spin.feed(round_results)
+        # 空转计数：本轮结果喂入计数器；重复调用早期提醒只在尾部追加，不改历史
+        for reminder in spin.feed(round_results, tool_calls):
+            session.add_message("user", reminder, type="repeat_reminder", injected=True)
+            log.info("重复调用早期提醒已追加")
 
         if turn.app is not None:
             turn.app.token_meter = llm.meter

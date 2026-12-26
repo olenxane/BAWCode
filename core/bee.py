@@ -856,7 +856,11 @@ def _run_bee_loop(task: dict, record: dict, messages: List[dict], tool_defs: Lis
             for call in norm_calls:
                 if call not in processed:
                     messages.append(subagent_mod._normalize_tool_msg(call, "工具执行被中断，未获得结果"))
-        spin.feed(round_results)
+        # 重复调用早期提醒只在尾部追加，不改历史
+        for reminder in spin.feed(round_results, norm_calls):
+            messages.append(
+                {"role": "user", "content": reminder, "type": "repeat_reminder", "injected": True}
+            )
         _drain_inbox(task, record, messages, state)
         bee_save_record(rt["config"], state, record)
     # 循环内统一出口

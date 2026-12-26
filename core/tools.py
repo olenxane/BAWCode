@@ -1291,25 +1291,103 @@ _EXACT_DEDUP_TOOLS = {"write", "edit_file", "delete_file"}
 _SPIN_EXACT_TOOLS = {"read", "search", "glob", "list_directory", "rag_search", "read_memory", "load_skill", "webfetch", "recall_archive"}
 
 
+# 轮询/等待类工具：同参数重复调用是正常等待语义，早期提醒豁免（空转终止判据不变）
+_POLL_TOOLS = {"wait_subagent", "query_subagent", "bee_query"}
+
+
+def _normalized_call_key(call) -> tuple:
+    """调用指纹：(工具名, 规范化参数 JSON)；description 是留档说明不参与判重"""
+    if not isinstance(call, dict):
+        return ("", "")
+    name = str(call.get("name") or "")
+    args = call.get("arguments")
+    if not isinstance(args, dict):
+        args = {}
+    args = {k: v for k, v in args.items() if k != "description"}
+    try:
+        return name, json.dumps(args, sort_keys=True, ensure_ascii=False, default=str)
+    except (TypeError, ValueError):
+        return name, repr(sorted(args.items(), key=lambda kv: str(kv[0])))
+
+
 class SpinGuard:
-    """空转计数器：结果重复出现才开始计数，计满才终止回合，主循环与子代理循环共用。
+    """空转计数器：结果重复出现才开始计数，计满才终止回合，主/子代理/协作循环共用。
 
     只读观察工具与变更类工具按精确结果判重（read 另含分页范围），其余工具辅以 ≥0.9 前缀
     相似度判重；本轮含重复则计数累加，整轮全新结果清零。
+    早期提醒（不拦截、不改历史）：同一调用连续重复或同输入同结果重复达到阈值时，
+    feed 返回待尾部追加的 reminder 文本，每回合至多 REMIND_BUDGET 条、同指纹只提醒一次；
+    轮询类工具豁免。终止判据与提醒相互独立，提醒不影响空转计数。
     """
 
     FUZZ_RATIO = 0.9
     FUZZ_PREFIX = 512
     RECENT_CAP = 32
+    STREAK_REMIND_AT = 3  # 同一 name+参数连续调用达此次数提醒
+    RESULT_REMIND_AT = 2  # 同输入同结果出现达此次数提醒
+    REMIND_BUDGET = 3  # 每回合（每个 SpinGuard 实例）提醒上限
 
     def __init__(self, kill_count: int = 12):
         self.kill_count = max(1, int(kill_count))
         self.seen: set = set()
         self.recent: dict = {}
         self.count = 0
+        self._streak_key: tuple = ("", "")
+        self._streak = 0
+        self._result_counts: dict = {}
+        self._reminded: set = set()
+        self._reminders_sent = 0
 
-    def feed(self, results) -> None:
-        """喂入本轮全部工具结果消息并更新计数，空轮或整轮全新结果为清零"""
+    def _reminders(self, results, calls) -> list:
+        """按本轮调用/结果更新重复状态，返回待追加的 reminder 文本列表（可为空）"""
+        out = []
+        pairs = list(zip(calls or [], results or []))
+        # 调用侧：连续同指纹 streak（跨轮次按调用序列连续计）
+        for call, _result in pairs:
+            key = _normalized_call_key(call)
+            if not key[0] or key[0] in _POLL_TOOLS:
+                self._streak_key, self._streak = ("", ""), 0
+                continue
+            self._streak = self._streak + 1 if key == self._streak_key else 1
+            self._streak_key = key
+            if self._streak == self.STREAK_REMIND_AT:
+                out.append((
+                    ("streak", key),
+                    f"[重复调用提醒] 工具 {key[0]} 已连续以相同参数调用 {self._streak} 次。"
+                    "不要原样重试：换参数、换工具，或基于已有结果推进；"
+                    "若结果一直不变，先说明卡点再决定下一步。",
+                ))
+        # 结果侧：同输入同结果（精确正文判重，模糊相似只进空转计数不进提醒）
+        for call, result in pairs:
+            key = _normalized_call_key(call)
+            if not key[0] or key[0] in _POLL_TOOLS or not isinstance(result, dict):
+                continue
+            body = re.sub(r"\s+", "", memory_mod.content_text(result.get("content")))
+            rkey = (key, hashlib.sha256(body.encode("utf-8")).hexdigest())
+            self._result_counts[rkey] = self._result_counts.get(rkey, 0) + 1
+            if self._result_counts[rkey] == self.RESULT_REMIND_AT:
+                out.append((
+                    ("result", rkey),
+                    f"[重复调用提醒] 工具 {key[0]} 以相同参数调用已得到相同结果 "
+                    f"{self._result_counts[rkey]} 次，重复调用不会带来新信息。"
+                    "请改参数、换思路，或基于已有结果推进。",
+                ))
+        reminders = []
+        for tag, text in out:
+            if tag in self._reminded or self._reminders_sent >= self.REMIND_BUDGET:
+                continue
+            self._reminded.add(tag)
+            self._reminders_sent += 1
+            reminders.append(text)
+        return reminders
+
+    def feed(self, results, calls=None) -> list:
+        """喂入本轮全部工具结果消息并更新计数，空轮或整轮全新结果为清零。
+
+        calls 为与 results 同序的本轮调用列表（可选）：提供时额外做重复调用
+        早期提醒判定，返回待尾部追加的 reminder 文本；不提供时行为与旧版一致。
+        """
+        reminders = self._reminders(results, calls) if calls else []
         dups = 0
         for m in results or []:
             tool = str(m.get("tool_name") or "")
@@ -1344,6 +1422,7 @@ class SpinGuard:
             if dup:
                 dups += 1
         self.count = self.count + dups if dups else 0
+        return reminders
 
     def spun_out(self) -> bool:
         return self.count >= self.kill_count
