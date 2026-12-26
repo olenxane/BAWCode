@@ -194,7 +194,6 @@ def bee_load_record(config, session, agent_id: str) -> Optional[dict]:
     return data if isinstance(data, dict) and isinstance(data.get("messages"), list) else None
 
 
-
 def cast_role_cfg(roles: dict, role: str) -> dict:
     item = roles.get(role) if isinstance(roles, dict) else None
     return item if isinstance(item, dict) else {}
@@ -236,6 +235,8 @@ class BeeState:
         self.escalations: Dict[str, dict] = {}
         self.esc_seq = 0
         self.inbox_a: List[dict] = []
+        self.dm_log: List[dict] = []
+        self.dm_seq = 0
         self.a_board_cursor = 0
         self.correction_rounds = 0
         self.correction_notified = False
@@ -255,6 +256,8 @@ class BeeState:
                 "escalations": self.escalations,
                 "esc_seq": self.esc_seq,
                 "inbox_a": self.inbox_a,
+                "dm_log": self.dm_log[-200:],
+                "dm_seq": self.dm_seq,
                 "a_board_cursor": self.a_board_cursor,
                 "correction_rounds": self.correction_rounds,
                 "correction_notified": self.correction_notified,
@@ -276,6 +279,8 @@ class BeeState:
         st.escalations = {str(k): v for k, v in (data.get("escalations") or {}).items() if isinstance(v, dict)}
         st.esc_seq = _int(data.get("esc_seq"), len(st.escalations))
         st.inbox_a = list(data.get("inbox_a") or [])
+        st.dm_log = [dict(e) for e in (data.get("dm_log") or []) if isinstance(e, dict)][-200:]
+        st.dm_seq = _int(data.get("dm_seq"), len(st.dm_log))
         st.a_board_cursor = _int(data.get("a_board_cursor"), 0)
         st.correction_rounds = _int(data.get("correction_rounds"), 0)
         st.correction_notified = bool(data.get("correction_notified"))
@@ -366,6 +371,7 @@ def snapshot_for_ui(session) -> Optional[dict]:
             "board": [dict(e) for e in st.board],
             "escalations": {str(k): dict(v) for k, v in st.escalations.items()},
             "correction_rounds": st.correction_rounds,
+            "messages": [dict(e) for e in st.dm_log],
         }
 
 
@@ -478,6 +484,23 @@ def _wake_a(state: BeeState, rt: Optional[dict], reason: str) -> bool:
         return False
 
 
+def _record_dm(config, state: BeeState, sender: str, sender_role: str,
+               target: str, text: str, kind: str) -> None:
+    with state.lock:
+        state.dm_seq += 1
+        state.dm_log.append({
+            "seq": state.dm_seq,
+            "from": sender,
+            "from_role": sender_role,
+            "to": target,
+            "kind": kind,
+            "text": text,
+            "ts": time.strftime("%Y-%m-%d %H:%M:%S"),
+        })
+        del state.dm_log[:-200]
+        _save_state(config, state)
+
+
 def send_dm(config, state: BeeState, sender: str, sender_role: str, target: str, text: str,
             rt: Optional[dict], kind: str = "dm") -> Tuple[bool, str]:
     """定向消息：A 入 inbox_a 并唤醒；存活智能体入其 inbox（轮次边界消费）；
@@ -493,10 +516,14 @@ def send_dm(config, state: BeeState, sender: str, sender_role: str, target: str,
                                   "ts": time.strftime("%Y-%m-%d %H:%M:%S")})
             _save_state(config, state)
         _wake_a(state, rt, f"{sender}（{_ROLE_LABELS.get(sender_role, sender_role)}）发来消息")
+        _record_dm(config, state, sender, sender_role, TARGET_A, text, kind)
         return True, "消息已送达 A（A 会在下次被激活时看到）"
 
     with state.lock:
-        return deliver_agent_message(config, state, sender, sender_role, target, label, rt, kind)
+        ok, msg = deliver_agent_message(config, state, sender, sender_role, target, label, rt, kind)
+    if ok:
+        _record_dm(config, state, sender, sender_role, target, text, kind)
+    return ok, msg
 
 
 def deliver_agent_message(config, state, sender, sender_role, target, label, rt, kind):

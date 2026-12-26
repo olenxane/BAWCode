@@ -399,6 +399,114 @@ class _State:
         self.instance_id = f"p{os.getpid()}"
 
 
+_BEE_ROLE_ORDER = {"coordinator": 0, "worker": 1, "reviewer": 2}
+_BEE_RUNNING = ("queued", "running")
+_BEE_FAILED = ("error", "interrupted", "cancelled", "max_rounds")
+_BEE_ESC_OPEN = ("open", "awaiting_a", "user_answered")
+
+
+def _bee_depth_of(ent: dict, agents_map: dict) -> int:
+    depth = 0
+    cur = str(ent.get("parent_id") or "")
+    guard = 32
+    while cur in agents_map and guard > 0:
+        depth += 1
+        cur = str((agents_map.get(cur) or {}).get("parent_id") or "")
+        guard -= 1
+    return depth
+
+
+def _bee_order_agents(agents_map: dict) -> list:
+    items = {}
+    for aid, ent in (agents_map or {}).items():
+        item = dict(ent)
+        item["id"] = str(item.get("id") or aid)
+        item["parent_id"] = str(item.get("parent_id") or "A")
+        item["depth"] = _bee_depth_of(item, agents_map)
+        items[item["id"]] = item
+
+    children = {}
+    roots = []
+    for item in items.values():
+        parent = item["parent_id"]
+        if parent in items and parent != item["id"]:
+            children.setdefault(parent, []).append(item)
+        else:
+            roots.append(item)
+
+    def sibling_key(item):
+        return (
+            _BEE_ROLE_ORDER.get(str(item.get("role") or ""), 3),
+            str(item.get("created_at") or ""),
+            item["id"],
+        )
+
+    ordered = []
+    seen = set()
+
+    def visit(item):
+        if item["id"] in seen:
+            return
+        seen.add(item["id"])
+        ordered.append(item)
+        for child in sorted(children.get(item["id"], []), key=sibling_key):
+            visit(child)
+
+    for root in sorted(roots, key=sibling_key):
+        visit(root)
+    for item in sorted(items.values(), key=sibling_key):
+        visit(item)
+    return ordered
+
+
+def _bee_live_for(streams, agent_id: str):
+    if not isinstance(streams, dict):
+        return None
+    slot = streams.get(str(agent_id or ""))
+    if not isinstance(slot, dict):
+        return None
+    text = str(slot.get("text") or "")
+    tools = [str(t) for t in (slot.get("tools") or [])]
+    return {
+        "phase": str(slot.get("phase") or ""),
+        "text_tail": text[-1200:],
+        "tools": tools[-4:],
+    }
+
+
+def _bee_counts(agents: list, escalations: list, board: list, messages: list) -> dict:
+    return {
+        "agents": len(agents),
+        "running": sum(1 for a in agents if str(a.get("status") or "") in _BEE_RUNNING),
+        "done": sum(1 for a in agents if str(a.get("status") or "") == "done"),
+        "failed": sum(1 for a in agents if str(a.get("status") or "") in _BEE_FAILED),
+        "open_escalations": sum(1 for x in escalations if x.get("open")),
+        "board": len(board),
+        "messages": len(messages),
+    }
+
+
+def _bee_summary(snap: dict) -> dict:
+    agents = list((snap.get("agents") or {}).values())
+    esc_open = 0
+    for esc in (snap.get("escalations") or {}).values():
+        if str(esc.get("status") or "") in _BEE_ESC_OPEN:
+            esc_open += 1
+    return {
+        "active": bool(snap.get("active")),
+        "paused": bool(snap.get("paused")),
+        "agents": len(agents),
+        "running": sum(1 for a in agents if str(a.get("status") or "") in _BEE_RUNNING),
+        "done": sum(1 for a in agents if str(a.get("status") or "") == "done"),
+        "failed": sum(1 for a in agents if str(a.get("status") or "") in _BEE_FAILED),
+        "escalations": esc_open,
+        "board": len(snap.get("board") or []),
+        "messages": len(snap.get("messages") or []),
+        "rounds_sum": sum(int(a.get("rounds") or 0) for a in agents),
+        "correction_rounds": int(snap.get("correction_rounds") or 0),
+    }
+
+
 def setup(ctx: PluginContext):
     st = _State()
 
@@ -866,20 +974,7 @@ def setup(ctx: PluginContext):
             try:
                 snap = ctx.host.bee.snapshot_for_ui(session) or {}
                 if snap:
-                    esc_open = 0
-                    for esc in (snap.get("escalations") or {}).values():
-                        if str(esc.get("status") or "") in ("open", "awaiting_a", "user_answered"):
-                            esc_open += 1
-                    agents = list((snap.get("agents") or {}).values())
-                    info["bee"] = {
-                        "active": bool(snap.get("active")),
-                        "paused": bool(snap.get("paused")),
-                        "agents": len(agents),
-                        "running": sum(1 for a in agents if str(a.get("status") or "") in ("queued", "running")),
-                        "escalations": esc_open,
-                        "board": len(snap.get("board") or []),
-                        "correction_rounds": int(snap.get("correction_rounds") or 0),
-                    }
+                    info["bee"] = _bee_summary(snap)
                 else:
                     info["bee"] = {"active": False}
             except Exception:
@@ -1463,41 +1558,37 @@ def setup(ctx: PluginContext):
         except Exception as e:
             return {"ok": False, "message": f"协作状态读取失败: {e}"}
         if not active or not snap:
-            return {"ok": True, "active": False, "agents": [], "board": [], "escalations": []}
-        agents_map = snap.get("agents") or {}
-        order = {"coordinator": 0, "worker": 1, "reviewer": 2}
-        agents = []
-        for ent in agents_map.values():
-            item = dict(ent)
+            return {"ok": True, "active": False, "agents": [], "board": [],
+                    "escalations": [], "messages": [], "counts": _bee_counts([], [], [], [])}
+        app = _app()
+        streams = getattr(app, "subagent_stream", None) if app is not None else None
+        agents = _bee_order_agents(snap.get("agents") or {})
+        for item in agents:
             item["role_label"] = _bee_role_label(item.get("role"))
             item["status"] = str(item.get("status") or "")
             item["status_label"] = ctx.host.agents.status_label(item["status"]) if ctx.host.agents is not None else item["status"]
-            item["parent_id"] = str(item.get("parent_id") or "A")
-            agents.append(item)
-        agents.sort(key=lambda x: (order.get(str(x.get("role") or ""), 3), str(x.get("id") or "")))
-        esc_status_open = ("open", "awaiting_a", "user_answered")
+            item["live"] = _bee_live_for(streams, item["id"])
         escalations = []
         for esc in (snap.get("escalations") or {}).values():
             item = dict(esc)
             item["reporter_label"] = _bee_role_label(item.get("reporter_role"))
-            item["open"] = str(item.get("status") or "") in esc_status_open
+            item["open"] = str(item.get("status") or "") in _BEE_ESC_OPEN
             escalations.append(item)
         escalations.sort(key=lambda x: str(x.get("id") or ""))
         board = [dict(e) for e in (snap.get("board") or [])]
         board.sort(key=lambda x: int(x.get("seq") or 0))
         for e in board:
             e["role_label"] = _bee_role_label(e.get("role"))
-        counts = {
-            "agents": len(agents),
-            "running": sum(1 for a in agents if a["status"] in ("queued", "running")),
-            "open_escalations": sum(1 for x in escalations if x["open"]),
-            "board": len(board),
-        }
+        messages = [dict(e) for e in (snap.get("messages") or [])]
+        messages.sort(key=lambda x: int(x.get("seq") or 0))
+        for e in messages:
+            e["from_label"] = _bee_role_label(e.get("from_role"))
+        counts = _bee_counts(agents, escalations, board, messages)
         return {
             "ok": True, "active": True, "paused": bool(snap.get("paused")),
             "correction_rounds": int(snap.get("correction_rounds") or 0),
             "agents": agents, "board": board[-50:], "escalations": escalations[-30:],
-            "counts": counts,
+            "messages": messages[-50:], "counts": counts,
         }
 
     def _bee_state_for_op() -> tuple[Any, Any, Optional[dict]]:

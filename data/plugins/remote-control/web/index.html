@@ -433,10 +433,6 @@
   .tag { flex: none; font-size: 12px; padding: 1px 7px; border-radius: 999px; background: var(--accent-soft); color: var(--accent-deep); }
   .tag.gray { background: var(--bg); color: var(--faint); border: 1px solid var(--line); }
 
-  /* 协作模式（/bee）面板 */
-  .bee-card { background: var(--bg); border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; }
-  .bee-summary { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-  .bee-summary .tag { font-size: 11.5px; }
   .bee-agent { padding: 7px 0; border-top: 1px solid var(--line); }
   .bee-agent:first-child { border-top: none; }
   .bee-agent .a-head { display: flex; align-items: center; gap: 6px; min-width: 0; }
@@ -447,11 +443,24 @@
   .bee-agent .a-status.error { color: var(--red); }
   .bee-agent .a-parent { margin-left: auto; flex: none; font-size: 11.5px; color: var(--faint); }
   .bee-agent .a-task { margin-top: 2px; font-size: 12px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bee-agent .a-head { cursor: pointer; }
+  .bee-agent .a-meta { margin-left: auto; flex: none; font-size: 11.5px; color: var(--faint); }
+  .bee-agent .a-live {
+    margin-top: 2px; font-size: 11.5px; color: var(--faint);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .bee-agent .a-detail {
+    margin-top: 5px; padding: 7px 9px; background: var(--card); border: 1px solid var(--line);
+    border-radius: 9px; font-size: 12px; color: var(--dim); white-space: pre-wrap; word-break: break-word;
+  }
+  .bee-agent .a-detail .d-meta { color: var(--faint); font-size: 11.5px; margin-top: 4px; }
+  #chip-bee { background: var(--accent-soft); color: var(--accent-deep); font-weight: 600; }
+  #chip-bee .bee-flag { color: var(--amber); }
   .bee-block-title { margin: 10px 0 5px; font-size: 12px; color: var(--faint); display: flex; align-items: center; gap: 6px; }
-  .bee-board-item, .bee-esc-item { padding: 7px 0; border-top: 1px solid var(--line); font-size: 12px; }
-  .bee-board-item:first-child, .bee-esc-item:first-child { border-top: none; }
-  .bee-board-item .b-meta, .bee-esc-item .e-meta { color: var(--faint); font-size: 11.5px; margin-bottom: 2px; }
-  .bee-board-item .b-text, .bee-esc-item .e-q { color: var(--dim); white-space: pre-wrap; word-break: break-word; }
+  .bee-board-item, .bee-esc-item, .bee-msg-item { padding: 7px 0; border-top: 1px solid var(--line); font-size: 12px; }
+  .bee-board-item:first-child, .bee-esc-item:first-child, .bee-msg-item:first-child { border-top: none; }
+  .bee-board-item .b-meta, .bee-esc-item .e-meta, .bee-msg-item .m-meta { color: var(--faint); font-size: 11.5px; margin-bottom: 2px; }
+  .bee-board-item .b-text, .bee-esc-item .e-q, .bee-msg-item .m-text { color: var(--dim); white-space: pre-wrap; word-break: break-word; }
   .bee-esc-item .e-ctx { margin-top: 3px; color: var(--faint); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; }
   .bee-esc-item .e-answer { margin-top: 3px; color: var(--accent-deep); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; }
   .bee-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; }
@@ -462,6 +471,54 @@
   }
   .bee-message-row input:focus { border-color: var(--accent); }
   .bee-empty { color: var(--faint); font-size: 12px; padding: 6px 2px; }
+
+  body.bee-fs-open #session-bar, body.bee-fs-open #log, body.bee-fs-open #ask-card,
+  body.bee-fs-open #confirm-card, body.bee-fs-open #retry-panel,
+  body.bee-fs-open #wrap > footer { display: none !important; }
+  #bee-fs { flex: 1; min-height: 0; display: flex; flex-direction: column; }
+  #bee-fs[hidden] { display: none !important; }
+  .bee-fs-bar {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    padding: 8px 14px; background: var(--card); border-bottom: 1px solid var(--line);
+  }
+  .bee-fs-bar .bee-fs-title { font-weight: 650; font-size: 14px; color: var(--accent-deep); }
+  .bee-fs-bar .bee-fs-spacer { flex: 1; }
+  .bee-fs-grid {
+    flex: 1; min-height: 0; display: grid; gap: 12px; padding: 12px 14px;
+    grid-template-columns: 330px minmax(0, 1fr) 350px; align-items: stretch;
+  }
+  .bee-fs-col {
+    background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+    box-shadow: var(--shadow); padding: 12px 14px; overflow-y: auto; min-height: 0;
+  }
+  .bee-fs-col > h3 { margin: 0 0 8px; font-size: 13px; color: var(--dim); font-weight: 650; }
+  .bee-fs-counts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 10px; }
+  .bee-fs-count {
+    background: var(--bg); border: 1px solid var(--line); border-radius: 10px;
+    padding: 7px 4px; text-align: center;
+  }
+  .bee-fs-count b { display: block; font-size: 16px; line-height: 1.25; }
+  .bee-fs-count span { font-size: 11px; color: var(--faint); }
+  .bee-fs-count.warn b { color: var(--amber); }
+  .bee-fs-count.bad b { color: var(--red); }
+  .bee-fs-count.good b { color: var(--green); }
+  .bee-fs-esc {
+    background: var(--amber-soft); border: 1px solid #f3e2bd; border-radius: 10px;
+    padding: 9px 11px; margin-bottom: 10px;
+  }
+  .bee-fs-esc .e-meta { color: var(--faint); font-size: 11.5px; margin-bottom: 2px; }
+  .bee-fs-esc .e-q { color: var(--ink); font-size: 12.5px; }
+  .bee-fs-esc .e-ctx { margin-top: 3px; color: var(--faint); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; }
+  .bee-fs-esc .e-answer { margin-top: 3px; color: var(--accent-deep); font-size: 11.5px; white-space: pre-wrap; word-break: break-word; }
+  .bee-fs-opt { display: block; width: 100%; text-align: left; margin-top: 7px; }
+  .bee-fs-opt small { display: block; color: var(--faint); font-weight: 400; }
+  @media (max-width: 1100px) {
+    .bee-fs-grid { grid-template-columns: 290px minmax(0, 1fr) 310px; }
+  }
+  @media (max-width: 860px) {
+    .bee-fs-grid { display: block; overflow-y: auto; padding: 10px; }
+    .bee-fs-col { overflow: visible; margin-bottom: 10px; }
+  }
 
   /* 模式分段选择 */
   .seg { display: flex; background: var(--bg); border: 1px solid var(--line); border-radius: 11px; padding: 3px; gap: 3px; }
@@ -699,10 +756,6 @@
         </div>
       </div>
       <div class="d-sec">
-        <div class="s-head">协作模式<button class="d-refresh" data-act="refresh-bee">刷新</button></div>
-        <div class="bee-card" id="bee-panel"><div class="empty-note">加载中…</div></div>
-      </div>
-      <div class="d-sec">
         <div class="s-head">Agent 角色<button class="d-refresh" data-act="refresh-agents">刷新</button></div>
         <div class="d-card" id="agent-list"><div class="empty-note">加载中…</div></div>
         <div class="btn-row">
@@ -749,6 +802,7 @@
     <div class="brand"><span class="dot" id="conn-dot"></span><span class="name">BAWCode 远程控制</span></div>
     <div id="phase-pill" role="status" aria-live="polite"><span class="spin" aria-hidden="true"></span><span id="phase-text"></span></div>
     <div class="chips">
+      <button class="chip" id="chip-bee" title="协作模式" aria-label="打开协作模式全屏视图" hidden></button>
       <button class="chip" id="chip-model" title="切换模型" aria-label="切换模型">—</button>
       <button class="chip" id="chip-mode" title="访问模式" aria-label="切换访问模式">—</button>
       <button class="chip" id="chip-settings" title="设置" aria-label="设置" style="font-size:15px;padding:3px 8px">⚙</button>
@@ -758,6 +812,26 @@
     <div id="inst-list" role="tablist" aria-label="本机 BAWCode 实例"></div>
     <button id="inst-more" title="实例总览与待处理" aria-label="实例总览与待处理">总览</button>
   </div>
+  <section id="bee-fs" hidden aria-label="协作模式全屏视图">
+    <div class="bee-fs-bar">
+      <span class="bee-fs-title">⬢ 协作模式</span>
+      <span class="tag" id="bee-fs-state">进行中</span>
+      <span class="tag gray" id="bee-fs-rounds" hidden></span>
+      <span class="bee-fs-spacer"></span>
+      <button class="btn small" id="bee-fs-back">← 返回聊天</button>
+    </div>
+    <div class="bee-fs-grid">
+      <div class="bee-fs-col" id="bee-fs-tree"></div>
+      <div class="bee-fs-col">
+        <div class="seg" role="tablist" aria-label="私信与信息板">
+          <button id="bee-fs-tab-msg" class="active" role="tab" aria-selected="true">私信</button>
+          <button id="bee-fs-tab-board" role="tab" aria-selected="false">信息板</button>
+        </div>
+        <div id="bee-fs-feed" style="margin-top:6px"></div>
+      </div>
+      <div class="bee-fs-col" id="bee-fs-side"></div>
+    </div>
+  </section>
   <div id="session-bar">
     <span class="s-title" id="s-title">—</span>
     <span class="grow"></span>
@@ -1631,6 +1705,7 @@ function renderHeader(s) {
   if (bee.active) {
     bits.push(`协作${bee.paused ? "暂停" : "中"} ${bee.agents || 0}个${bee.escalations ? ` · 待裁决${bee.escalations}` : ""}`);
   }
+  renderBeePill(bee);
   const exp = (s.expires_at || "").replace("T", " ").slice(0, 16);
   bits.push(`密钥至 ${exp}`);
   bits.push(`在线 ${s.clients}`);
@@ -2069,11 +2144,17 @@ function closeDrawer() {
 $("menu-btn").onclick = () => openDrawer();
 $("drawer-close").onclick = () => closeDrawer();
 $("scrim").onclick = () => closeDrawer();
+$("chip-bee").onclick = () => toggleBeeFs();
+$("bee-fs-back").onclick = () => closeBeeFs();
+$("bee-fs-tab-msg").onclick = () => { beeFeedTab = "msg"; if (beeDetailCache) renderBeeFeed(beeDetailCache); };
+$("bee-fs-tab-board").onclick = () => { beeFeedTab = "board"; if (beeDetailCache) renderBeeFeed(beeDetailCache); };
 $("chip-model").onclick = () => openDrawer("control");
 $("chip-mode").onclick = () => openDrawer("control");
 desktopMQ.addEventListener("change", mq => { if (mq.matches) closeDrawer(); });
 document.addEventListener("keydown", e => {
-  if (e.key === "Escape" && document.body.classList.contains("drawer-open") && !document.querySelector(".modal-scrim")) closeDrawer();
+  if (e.key !== "Escape" || document.querySelector(".modal-scrim")) return;
+  if (document.body.classList.contains("drawer-open")) closeDrawer();
+  else if (beeFsOpen) closeBeeFs();
 });
 
 const tabLoaders = { sessions: loadSessions, control: loadControl, info: loadInfo };
@@ -2168,7 +2249,6 @@ async function loadControl() {
   renderTokenCard();
   loadModels();
   loadWorkflows();
-  loadBee();
   loadAgents();
   loadUndo();
 }
@@ -2248,124 +2328,303 @@ function agentOptions() {
   return opts;
 }
 
-/* ================= 协作模式面板（/bee） ================= */
 let beeDetailCache = null;
 let beeLoading = false;
+let beeFsOpen = false;
+let beeFeedTab = "msg";
+const beeExpanded = new Set();
+let beePollTimer = null;
+
+function renderBeePill(bee) {
+  const pill = $("chip-bee");
+  if (!pill) return;
+  if (!bee || !bee.active) { pill.hidden = true; return; }
+  pill.hidden = false;
+  pill.innerHTML = "";
+  pill.append(document.createTextNode(
+    `⬢ 协作${bee.paused ? "暂停" : "中"} · 运行${bee.running || 0}`));
+  if (bee.escalations) {
+    const flag = el("span", "bee-flag", ` · ⚑待裁决${bee.escalations}`);
+    pill.append(flag);
+  }
+}
 const BEE_STATUS_CLASS = { running: "running", queued: "running", done: "", error: "error", interrupted: "error", cancelled: "error", max_rounds: "error" };
 function beeEscStatusLabel(status) {
   return { open: "待处理", awaiting_a: "待 A 裁决", user_answered: "用户已答复", resolved: "已裁决", void: "已作废" }[status] || status || "未知";
 }
 function beeAgentStatusClass(status) { return BEE_STATUS_CLASS[status] || ""; }
-function beeCtlBtn(act, text, cls) {
-  const b = el("button", "btn small" + (cls ? " " + cls : ""), text);
-  b.dataset.act = act;
-  return b;
+
+function openBeeFs() {
+  beeFsOpen = true;
+  document.body.classList.add("bee-fs-open");
+  $("bee-fs").hidden = false;
+  closeDrawer();
+  loadBee(true);
+  syncBeePoll(true);
 }
-function renderBeePanel(r) {
-  const box = $("bee-panel");
+function closeBeeFs() {
+  beeFsOpen = false;
+  document.body.classList.remove("bee-fs-open");
+  $("bee-fs").hidden = true;
+  syncBeePoll(false);
+  const pill = $("chip-bee");
+  if (pill && !pill.hidden) pill.focus();
+}
+function toggleBeeFs() {
+  if (beeFsOpen) closeBeeFs();
+  else openBeeFs();
+}
+function syncBeePoll(active) {
+  const want = beeFsOpen && active;
+  if (want && !beePollTimer) {
+    beePollTimer = setInterval(() => {
+      if (beeFsOpen) loadBee();
+    }, 5000);
+  } else if (!want && beePollTimer) {
+    clearInterval(beePollTimer);
+    beePollTimer = null;
+  }
+}
+
+function renderBeeTree(r) {
+  const box = $("bee-fs-tree");
   box.innerHTML = "";
-  if (!r.ok) { box.append(el("div", "empty-note", r.message || "读取失败")); return; }
+  const agents = r.agents || [];
+  box.append(el("h3", "", `编排树（${agents.length}）`));
   if (!r.active) {
-    box.append(el("div", "bee-empty", "协作模式未激活。开启后，下一条消息会交给规划智能体 A 拆解编排。"));
+    box.append(el("div", "bee-empty", "协作模式未激活。"));
+    return;
+  }
+  if (!agents.length) box.append(el("div", "bee-empty", "尚未派发智能体"));
+  for (const a of agents) {
+    const item = el("div", "bee-agent");
+    item.style.marginLeft = `${(a.depth || 0) * 16}px`;
+    const head = el("div", "a-head");
+    head.title = "点击展开/收起详情";
+    head.append(el("span", "a-id", a.id || "?"));
+    head.append(el("span", "a-role", a.role_label || a.role || ""));
+    head.append(el("span", "a-status " + beeAgentStatusClass(a.status),
+      `${a.status_label || a.status}${a.rounds ? ` · ${a.rounds}轮` : ""}`));
+    const metaBits = [];
+    if (a.model) metaBits.push(a.model);
+    if (a.inbox_pending) metaBits.push(`✉${a.inbox_pending}`);
+    if (metaBits.length) head.append(el("span", "a-meta", metaBits.join(" · ")));
+    item.append(head);
+    if (a.task) item.append(el("div", "a-task", a.task));
+    if (a.live) {
+      const tail = (a.live.text_tail || "").trim().split("\n").filter(Boolean).pop() || "";
+      const liveText = a.live.phase || tail || (a.live.tools || []).slice(-1)[0] || "";
+      if (liveText) item.append(el("div", "a-live", `⠋ ${liveText}`));
+    }
+    const detail = el("div", "a-detail");
+    detail.hidden = !beeExpanded.has(a.id);
+    if (a.task) detail.append(el("div", "", `任务：${a.task}`));
+    if (a.summary) detail.append(el("div", "", `摘要：${a.summary}`));
+    if (a.live && a.live.text_tail) detail.append(el("div", "", `直播：${a.live.text_tail}`));
+    if (a.live && a.live.tools && a.live.tools.length) {
+      detail.append(el("div", "", `最近工具：${a.live.tools.join("；")}`));
+    }
+    const timeBits = [];
+    if (a.created_at) timeBits.push(`创建 ${a.created_at}`);
+    if (a.finished_at) timeBits.push(`结束 ${a.finished_at}`);
+    timeBits.push(`上级 ${a.parent_id || "A"}`);
+    if (a.inbox_pending) timeBits.push(`信箱待读 ${a.inbox_pending}`);
+    detail.append(el("div", "d-meta", timeBits.join(" · ")));
+    item.append(detail);
+    head.onclick = () => {
+      if (beeExpanded.has(a.id)) beeExpanded.delete(a.id);
+      else beeExpanded.add(a.id);
+      detail.hidden = !beeExpanded.has(a.id);
+    };
+    box.append(item);
+  }
+}
+
+function renderBeeFeed(r) {
+  const tabMsg = $("bee-fs-tab-msg");
+  const tabBoard = $("bee-fs-tab-board");
+  tabMsg.classList.toggle("active", beeFeedTab === "msg");
+  tabBoard.classList.toggle("active", beeFeedTab === "board");
+  tabMsg.setAttribute("aria-selected", String(beeFeedTab === "msg"));
+  tabBoard.setAttribute("aria-selected", String(beeFeedTab === "board"));
+
+  const box = $("bee-fs-feed");
+  box.innerHTML = "";
+  if (beeFeedTab === "msg") {
+    const messages = (r.messages || []).slice().reverse();
+    if (!messages.length) box.append(el("div", "bee-empty", "暂无私信"));
+    for (const m of messages) {
+      const item = el("div", "bee-msg-item");
+      const fromLabel = m.from_label ? `（${m.from_label}）` : "";
+      item.append(el("div", "m-meta",
+        `${m.ts || ""} · ${m.from || "?"}${fromLabel} → ${m.to || "?"}${m.kind ? ` · ${m.kind}` : ""}`));
+      item.append(el("div", "m-text", m.text || ""));
+      box.append(item);
+    }
+  } else {
+    const board = (r.board || []).slice().reverse();
+    if (!board.length) box.append(el("div", "bee-empty", "信息板暂无内容"));
+    for (const e of board) {
+      const item = el("div", "bee-board-item");
+      item.append(el("div", "b-meta",
+        `#${e.seq} · ${e.author}（${e.role_label || e.role || ""}） · ${e.ts || ""}`));
+      item.append(el("div", "b-text", e.text || ""));
+      box.append(item);
+    }
+  }
+}
+
+function beeCountCell(label, value, cls) {
+  const cell = el("div", "bee-fs-count" + (cls ? " " + cls : ""));
+  cell.append(el("b", "", String(value || 0)));
+  cell.append(el("span", "", label));
+  return cell;
+}
+function renderBeeSide(r) {
+  const box = $("bee-fs-side");
+  const oldInput = box.querySelector("#bee-fs-msg");
+  const draft = oldInput ? oldInput.value : "";
+  const draftFocused = oldInput && document.activeElement === oldInput;
+  const draftCursor = draftFocused ? oldInput.selectionStart : null;
+  box.innerHTML = "";
+
+  if (!r.active) {
+    box.append(el("h3", "", "概览"));
+    box.append(el("div", "bee-empty",
+      "协作模式未激活。开启后，下一条消息会交给规划智能体 A 拆解编排。"));
     const actions = el("div", "bee-actions");
-    actions.append(beeCtlBtn("bee-on", "开启协作", "primary"));
+    const onBtn = el("button", "btn small primary", "开启协作");
+    onBtn.onclick = () => beeControl("on", onBtn);
+    actions.append(onBtn);
     box.append(actions);
     return;
   }
+
   const counts = r.counts || {};
-  const summary = el("div", "bee-summary");
-  summary.append(el("span", "tag", r.paused ? "已暂停" : "进行中"));
-  summary.append(el("span", "tag gray", `智能体 ${counts.agents || 0} · 活跃 ${counts.running || 0}`));
-  summary.append(el("span", "tag gray", `信息板 ${counts.board || 0}`));
-  summary.append(el("span", "tag gray", `未决裁决 ${counts.open_escalations || 0}`));
-  if (r.correction_rounds) summary.append(el("span", "tag gray", `修正 ${r.correction_rounds}`));
-  box.append(summary);
+  box.append(el("h3", "", "概览"));
+  const grid = el("div", "bee-fs-counts");
+  grid.append(beeCountCell("智能体", counts.agents));
+  grid.append(beeCountCell("运行", counts.running, "good"));
+  grid.append(beeCountCell("完成", counts.done));
+  grid.append(beeCountCell("异常", counts.failed, counts.failed ? "bad" : ""));
+  grid.append(beeCountCell("待裁决", counts.open_escalations,
+    counts.open_escalations ? "warn" : ""));
+  grid.append(beeCountCell("私信", counts.messages));
+  box.append(grid);
 
   const actions = el("div", "bee-actions");
-  actions.append(beeCtlBtn(r.paused ? "bee-continue" : "bee-pause", r.paused ? "恢复协作" : "暂停协作"));
-  actions.append(beeCtlBtn("bee-cancel", "退出协作", "danger"));
+  actions.style.margin = "0 0 4px";
+  const pauseBtn = el("button", "btn small", r.paused ? "恢复协作" : "暂停协作");
+  pauseBtn.onclick = () => beeControl(r.paused ? "continue" : "pause", pauseBtn);
+  const cancelBtn = el("button", "btn small danger", "退出协作");
+  cancelBtn.onclick = () => beeControl("cancel", cancelBtn);
+  actions.append(pauseBtn, cancelBtn);
   box.append(actions);
 
   const msgRow = el("div", "bee-message-row");
   const msgInput = el("input");
+  msgInput.id = "bee-fs-msg";
   msgInput.placeholder = "给规划智能体 A 发消息…";
   msgInput.setAttribute("aria-label", "给规划智能体 A 发消息");
-  const msgBtn = el("button", "btn small", "发送");
-  msgBtn.dataset.act = "bee-message-send";
+  const msgBtn = el("button", "btn small primary", "发送");
+  msgBtn.onclick = () => beeSendMessage(msgInput);
+  msgInput.addEventListener("keydown", e => {
+    if (e.key === "Enter") beeSendMessage(msgInput);
+  });
   msgRow.append(msgInput, msgBtn);
   box.append(msgRow);
-  box._beeMsgInput = msgInput;
-
-  const agents = r.agents || [];
-  box.append(el("div", "bee-block-title", `编排名册（${agents.length}）`));
-  if (!agents.length) box.append(el("div", "bee-empty", "尚未派发智能体"));
-  for (const a of agents) {
-    const item = el("div", "bee-agent");
-    const head = el("div", "a-head");
-    head.append(el("span", "a-id", a.id || "?"));
-    head.append(el("span", "a-role", a.role_label || a.role || ""));
-    head.append(el("span", "a-status " + beeAgentStatusClass(a.status), `${a.status_label || a.status}${a.rounds ? ` · ${a.rounds}轮` : ""}`));
-    head.append(el("span", "a-parent", `← ${a.parent_id || "A"}`));
-    item.append(head);
-    if (a.task) item.append(el("div", "a-task", a.task));
-    box.append(item);
+  if (draft) msgInput.value = draft;
+  if (draftFocused) {
+    msgInput.focus();
+    const pos = draftCursor == null ? msgInput.value.length : draftCursor;
+    msgInput.setSelectionRange(pos, pos);
   }
 
   const escs = r.escalations || [];
   box.append(el("div", "bee-block-title", `裁决单（${escs.length}）`));
   if (!escs.length) box.append(el("div", "bee-empty", "暂无裁决单"));
   for (const escd of escs) {
-    const item = el("div", "bee-esc-item");
-    item.append(el("div", "e-meta", `${escd.id} · ${beeEscStatusLabel(escd.status)} · 来自 ${escd.reporter}（${escd.reporter_label || escd.reporter_role || ""}） · ${escd.ts || ""}`));
+    const item = el("div", "bee-fs-esc");
+    item.append(el("div", "e-meta",
+      `${escd.id} · ${beeEscStatusLabel(escd.status)} · 来自 ${escd.reporter}（${escd.reporter_label || escd.reporter_role || ""}） · ${escd.ts || ""}`));
     item.append(el("div", "e-q", escd.question || ""));
     if (escd.context) item.append(el("div", "e-ctx", `上下文：${escd.context}`));
     if (escd.user_answer) item.append(el("div", "e-answer", `用户答复：${escd.user_answer}`));
-    if (escd.answer) item.append(el("div", "e-answer", `裁决（${escd.ruled_by || "?"}）：${escd.answer}`));
+    if (escd.answer) {
+      item.append(el("div", "e-answer", `裁决（${escd.ruled_by || "?"}）：${escd.answer}`));
+    }
     if (escd.open) {
-      const row = el("div", "bee-actions");
-      const btn = el("button", "btn small primary", "裁决");
-      btn.onclick = () => openBeeRuleModal(escd);
-      row.append(btn);
-      item.append(row);
+      for (const opt of escd.options || []) {
+        const optBtn = el("button", "btn small bee-fs-opt", opt.title || "");
+        if (opt.description) optBtn.append(el("small", "", opt.description));
+        optBtn.onclick = () => openBeeRuleModal(escd, opt.title || "");
+        item.append(optBtn);
+      }
+      const freeBtn = el("button", "btn small bee-fs-opt", "自行填写裁决…");
+      freeBtn.onclick = () => openBeeRuleModal(escd);
+      item.append(freeBtn);
     }
     box.append(item);
   }
-
-  const board = r.board || [];
-  box.append(el("div", "bee-block-title", `信息板（${board.length}）`));
-  if (!board.length) box.append(el("div", "bee-empty", "信息板暂无内容"));
-  for (const e of board.slice().reverse()) {
-    const item = el("div", "bee-board-item");
-    item.append(el("div", "b-meta", `#${e.seq} · ${e.author}（${e.role_label || e.role || ""}） · ${e.ts || ""}`));
-    item.append(el("div", "b-text", e.text || ""));
-    box.append(item);
-  }
 }
+
+function renderBeeFs(r) {
+  const stateTag = $("bee-fs-state");
+  const roundsTag = $("bee-fs-rounds");
+  if (!r.ok) {
+    stateTag.textContent = "读取失败";
+    roundsTag.hidden = true;
+    const tree = $("bee-fs-tree");
+    tree.innerHTML = "";
+    tree.append(el("h3", "", "编排树"));
+    tree.append(el("div", "empty-note", r.message || "读取失败"));
+    $("bee-fs-feed").innerHTML = "";
+    $("bee-fs-side").innerHTML = "";
+    return;
+  }
+  stateTag.textContent = !r.active ? "未激活" : (r.paused ? "已暂停" : "进行中");
+  roundsTag.textContent = r.correction_rounds ? `修正 ${r.correction_rounds} 轮` : "";
+  roundsTag.hidden = !r.correction_rounds;
+  renderBeeTree(r);
+  renderBeeFeed(r);
+  renderBeeSide(r);
+}
+
 async function loadBee(force) {
   if (beeLoading) return;
   beeLoading = true;
   try {
     const r = await api("/api/bee");
     beeDetailCache = r;
-    renderBeePanel(r);
+    if (beeFsOpen) renderBeeFs(r);
+    syncBeePoll(!!r.active);
   } catch (e) {
-    const box = $("bee-panel");
-    box.innerHTML = "";
-    box.append(el("div", "empty-note", "网络错误: " + e));
+    if (beeFsOpen) renderBeeFs({ ok: false, message: "网络错误: " + e });
   } finally {
     beeLoading = false;
   }
 }
 function refreshBeeFromStatus(s) {
-  // 摘要没变化时不整段重拉；激活态有变化或面板还没明细时才拉 /api/bee
   const b = s.bee || {};
-  const sig = JSON.stringify([b.active, b.paused, b.agents, b.running, b.escalations, b.board, b.correction_rounds]);
+  const sig = JSON.stringify([b.active, b.paused, b.agents, b.running, b.done, b.failed,
+    b.escalations, b.board, b.messages, b.rounds_sum, b.correction_rounds]);
   const changed = sig !== state._beeSig;
   if (state.data) state.data.bee = b;
+  syncBeePoll(!!b.active);
   if (!changed) return;
   state._beeSig = sig;
-  const panel = typeof $ === "function" ? $("bee-panel") : null;
-  if ((b.active || beeDetailCache) && panel && document.body.classList.contains("drawer-open")) loadBee();
+  if (beeFsOpen && (b.active || beeDetailCache)) loadBee();
+}
+async function beeSendMessage(inp) {
+  const text = inp.value.trim();
+  if (!text) { toast("消息内容不能为空", true); return; }
+  const r = await api("/api/bee/message", { text });
+  toast(r.ok ? (r.result || "已发送") : (r.message || "发送失败"), !r.ok);
+  if (r.ok) {
+    inp.value = "";
+    beeDetailCache = null;
+    loadBee(true);
+  }
 }
 async function beeControl(action, btn) {
   const exec = async () => {
@@ -2376,7 +2635,7 @@ async function beeControl(action, btn) {
   if (action === "cancel") twoTap(btn, exec);
   else await exec();
 }
-function openBeeRuleModal(escd) {
+function openBeeRuleModal(escd, preset) {
   const scrim = el("div", "modal-scrim");
   const modal = el("div", "modal");
   modal.style.maxWidth = "560px";
@@ -2392,7 +2651,7 @@ function openBeeRuleModal(escd) {
     optBox.textContent = "候选：" + escd.options.map((o, i) => `${i + 1}. ${o.title}${o.description ? `（${o.description}）` : ""}`).join("；");
     body.append(optBox);
   }
-  const ta = stTextarea("", "写清最终裁决与理由；会直接送达上报智能体");
+  const ta = stTextarea(preset || "", "写清最终裁决与理由；会直接送达上报智能体");
   body.append(stRow("裁决内容", ta));
   const actions = el("div", "st-actions");
   const okBtn = el("button", "btn small primary", "提交裁决");
@@ -3480,19 +3739,6 @@ document.querySelector(".d-body").addEventListener("click", async e => {
     if (act === "refresh-sessions") loadSessions();
     else if (act === "refresh-models") loadModels();
     else if (act === "refresh-workflows") loadWorkflows();
-    else if (act === "refresh-bee") loadBee(true);
-    else if (act === "bee-on" || act === "bee-pause" || act === "bee-continue" || act === "bee-cancel")
-      beeControl(act.replace("bee-", ""), btn);
-    else if (act === "bee-message-send") {
-      const panel = $("bee-panel");
-      const inp = panel && panel._beeMsgInput;
-      const text = inp ? inp.value.trim() : "";
-      if (!text) { toast("消息内容不能为空", true); return; }
-      const r = await api("/api/bee/message", { text });
-      toast(r.ok ? (r.result || "已发送") : (r.message || "发送失败"), !r.ok);
-      if (r.ok && inp) inp.value = "";
-      if (r.ok) { beeDetailCache = null; loadBee(true); }
-    }
     else if (act === "workflow-new") openWorkflowModal(null);
     else if (act === "refresh-agents") loadAgents();
     else if (act === "agent-new") openRoleModal(null);
