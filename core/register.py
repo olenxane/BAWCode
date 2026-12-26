@@ -1,4 +1,5 @@
 #该文件实现工具装饰器的注册，是插件系统的基础
+import difflib
 import inspect
 import json
 import time
@@ -108,11 +109,30 @@ def unregister_owner(owner: str) -> List[str]:
     return removed
 
 
+def unknown_tool_message(tool_name: str) -> str:
+    """未知工具的结构化反馈：相近工具名建议 + 延迟加载激活提示，供模型自纠"""
+    name = str(tool_name or "")
+    lines = [f"工具不存在: {name}"]
+    close = difflib.get_close_matches(name, list(_registry), n=3, cutoff=0.6)
+    if close:
+        lines.append("你是不是想用: " + ", ".join(close))
+        lines.append(
+            "若目标工具未出现在当前工具列表中，它可能是延迟加载工具："
+            f"先调用 tool_search(query=\"select:{close[0]}\") 激活，再重试调用。"
+        )
+    else:
+        lines.append(
+            "请只调用当前工具列表中声明的工具；低频或 MCP 工具可能需要先经 "
+            "tool_search 搜索并激活（query=\"select:<工具名>\"）。"
+        )
+    return "\n".join(lines)
+
+
 def call(tool_name: str, **kwargs: Any) -> Any:
     """调用已注册工具；首参命名避开 kwargs 撞名，工具形参可含 name"""
     if tool_name not in _registry:
         log.warn("调用未注册工具: %s", tool_name)
-        return f"工具不存在: {tool_name}"
+        return unknown_tool_message(tool_name)
     started = time.monotonic()
     try:
         return _registry[tool_name]["func"](**kwargs)
@@ -186,6 +206,150 @@ def _accepted_params(tool: dict) -> tuple:
     return result
 
 
+# 参数校验错误条数上限：逐条列出供模型自纠，超限截断防错误本身撑爆上下文
+MAX_ARG_ERRORS = 20
+# handler 异常回喂字符上限：头尾各半保留，错误头尾通常最有信息量
+MAX_ERROR_CHARS = 10000
+
+
+def truncate_error_text(text: Any, cap: int = MAX_ERROR_CHARS) -> str:
+    """超长错误文本头尾截断：保留首尾各半，中间标注省略字符数"""
+    s = str(text or "")
+    if cap <= 0 or len(s) <= cap:
+        return s
+    head = cap // 2
+    tail = cap - head
+    return f"{s[:head]}\n…[错误信息过长，省略中间 {len(s) - cap} 字符]…\n{s[-tail:]}"
+
+
+def _type_name(value: Any) -> str:
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, int):
+        return "integer"
+    if isinstance(value, float):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def _scalar_coercible(value: Any, kind: str) -> bool:
+    """标量容错口径：现有 handler 普遍 int()/float() 强转，数字字符串等可吃形态不误杀，
+    只拦 handler 必然处理不了的结构性错误"""
+    if kind == "string":
+        return isinstance(value, (str, int, float)) and not isinstance(value, bool)
+    if kind == "integer":
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, int):
+            return True
+        if isinstance(value, float):
+            return value.is_integer()
+        if isinstance(value, str):
+            try:
+                int(value.strip())
+                return True
+            except ValueError:
+                return False
+        return False
+    if kind == "number":
+        if isinstance(value, bool):
+            return False
+        if isinstance(value, (int, float)):
+            return True
+        if isinstance(value, str):
+            try:
+                float(value.strip())
+                return True
+            except ValueError:
+                return False
+        return False
+    if kind == "boolean":
+        if isinstance(value, bool):
+            return True
+        if isinstance(value, int):
+            return value in (0, 1)
+        return isinstance(value, str) and value.strip().lower() in ("true", "false")
+    return True
+
+
+def _validate_value(path: str, value: Any, schema: Any, errors: list) -> None:
+    """按 JSON Schema 子集递归校验单值，错误以 a.b[0] 路径逐条收集（上限内）"""
+    if len(errors) >= MAX_ARG_ERRORS or not isinstance(schema, dict) or value is None:
+        return
+    enum = schema.get("enum")
+    if isinstance(enum, list) and enum and value not in enum:
+        errors.append(
+            f"{path}: 值 {value!r} 不在允许枚举内（{', '.join(repr(e) for e in enum[:10])}）"
+        )
+        return
+    kind = str(schema.get("type") or "").lower()
+    if kind == "object":
+        if not isinstance(value, dict):
+            errors.append(f"{path}: 期望 object，实际 {_type_name(value)}")
+            return
+        props = schema.get("properties") if isinstance(schema.get("properties"), dict) else {}
+        required = schema.get("required") if isinstance(schema.get("required"), list) else []
+        for key in required:
+            if str(key) not in value:
+                errors.append(f"{path}.{key}: 缺少必填参数")
+                if len(errors) >= MAX_ARG_ERRORS:
+                    return
+        additional = schema.get("additionalProperties")
+        for key, item in value.items():
+            child = f"{path}.{key}"
+            if key in props:
+                _validate_value(child, item, props[key], errors)
+            elif additional is False:
+                errors.append(f"{child}: 未声明的参数")
+            elif isinstance(additional, dict):
+                _validate_value(child, item, additional, errors)
+            if len(errors) >= MAX_ARG_ERRORS:
+                return
+    elif kind == "array":
+        items = schema.get("items") if isinstance(schema.get("items"), dict) else {}
+        # 弱模型单字符串容错：items 为 string 时 handler 按行/单值处理是既有行为，不误杀
+        if isinstance(value, str) and str(items.get("type") or "").lower() == "string":
+            return
+        if not isinstance(value, (list, tuple)):
+            errors.append(f"{path}: 期望 array，实际 {_type_name(value)}")
+            return
+        for idx, item in enumerate(value):
+            _validate_value(f"{path}[{idx}]", item, items, errors)
+            if len(errors) >= MAX_ARG_ERRORS:
+                return
+    elif kind in ("string", "integer", "number", "boolean"):
+        if not _scalar_coercible(value, kind):
+            errors.append(f"{path}: 期望 {kind}，实际 {_type_name(value)}（{value!r:.60}）")
+
+
+def validate_args(tool_name: str, args: Any) -> List[str]:
+    """按工具 schema 校验已清洗参数（含嵌套），返回带路径的错误列表（至多 MAX_ARG_ERRORS 条）。
+
+    顶层必填缺失由 sanitize_args 的 missing 报告，此处不重复；未声明键已在清洗阶段丢弃，
+    不在此报错。None 视为未提供（可选参数的既有语义）。
+    """
+    tool = _registry.get(tool_name)
+    if tool is None or not isinstance(args, dict):
+        return []
+    schema = tool.get("schema") if isinstance(tool.get("schema"), dict) else {}
+    props = schema.get("properties") if isinstance(schema, dict) else None
+    if not isinstance(props, dict):
+        return []
+    errors: list = []
+    for key, prop in props.items():
+        if key in args:
+            _validate_value(str(key), args[key], prop, errors)
+        if len(errors) >= MAX_ARG_ERRORS:
+            break
+    return errors
+
+
 def sanitize_args(tool_name: str, args: Any) -> dict:
     """按工具 schema + 函数签名清洗参数，不修改入参。
 
@@ -196,6 +360,7 @@ def sanitize_args(tool_name: str, args: Any) -> dict:
         aliases   实际应用的 {别名: 目标名}
         required  声明的必填参数
         allowed   允许的参数名
+        errors    嵌套 schema 校验错误（带 a.b[0] 路径，见 validate_args）
     """
     result = {
         "args": dict(args) if isinstance(args, dict) else {},
@@ -204,6 +369,7 @@ def sanitize_args(tool_name: str, args: Any) -> dict:
         "aliases": {},
         "required": [],
         "allowed": [],
+        "errors": [],
     }
     tool = _registry.get(tool_name)
     if tool is None:
@@ -225,6 +391,7 @@ def sanitize_args(tool_name: str, args: Any) -> dict:
             clean.pop(key, None)
         result["dropped"] = dropped
     result["missing"] = [k for k in required if k not in clean]
+    result["errors"] = validate_args(tool_name, clean)
     return result
 
 
@@ -253,10 +420,17 @@ def arg_error_message(tool_name: str, sanitized: dict, detail: str = "") -> str:
     missing = sanitized.get("missing") or []
     allowed = sanitized.get("allowed") or []
     required = sanitized.get("required") or []
+    errors = sanitized.get("errors") or []
+    detail = truncate_error_text(detail, 2000) if detail else ""
     lines = []
     if missing:
         suffix = f"（{detail}）" if detail else ""
         lines.append(f"工具参数错误: {tool_name} 缺少必填参数: {', '.join(missing)}{suffix}")
+    elif errors:
+        lines.append(f"工具参数错误: {tool_name} 参数校验失败（{len(errors)} 处）:")
+        lines.extend(f"- {e}" for e in errors[:MAX_ARG_ERRORS])
+        if detail:
+            lines.append(detail)
     elif detail:
         lines.append(f"工具参数错误: {tool_name} 调用参数不合法: {detail}")
     else:

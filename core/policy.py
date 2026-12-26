@@ -696,8 +696,9 @@ def _evaluate(tool_name: str, args: Optional[dict], mode: str, root: Optional[Pa
     if not tool_name:
         return CONFIRM, "unknown_tool"
     if not register.has_tool(tool_name):
-        # 未注册工具（拼写错误、旧会话历史里的已删工具、已下线 MCP）：直接答复，不进确认面板
-        return DENY, f"工具不存在: {tool_name}"
+        # 未注册工具（拼写错误、旧会话历史里的已删工具、已下线 MCP）：直接答复，不进确认面板；
+        # reason 即模型看到的自纠反馈，带相近工具名与延迟激活提示
+        return DENY, register.unknown_tool_message(tool_name)
 
     # 项目始终允许规则（路径类工具的通配命中需通过项目边界校验）
     rules = load_allowlist(root).get("rules") or []

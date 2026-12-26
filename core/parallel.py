@@ -6,6 +6,7 @@ from typing import Callable, List, Optional, Sequence
 from core import memory as memory_mod
 from core import policy
 from core import proc
+from core import register
 from core.log import get_logger
 
 log = get_logger("parallel")
@@ -76,7 +77,7 @@ def run_group(
                 item = run_one(calls[index])
         except Exception as exc:
             log.error("并行工具 %s 执行异常: %r", calls[index].get("name"), exc)
-            item = {"content": f"工具执行错误: {exc}"}
+            item = {"content": f"工具执行错误: {register.truncate_error_text(exc)}"}
         finally:
             proc.clear_scope()
         with lock:

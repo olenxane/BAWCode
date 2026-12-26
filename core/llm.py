@@ -1368,17 +1368,20 @@ class LLM:
             outcome = "invalid_arguments"
             log.error("工具 %s 参数 JSON 不完整，拒绝执行", name)
         elif not register.has_tool(name or ""):
-            output = f"工具不存在: {name}"
+            output = register.unknown_tool_message(str(name or ""))
             outcome = "tool_not_found"
             log.warn("调用未注册工具: %s", name)
         else:
             sanitized = register.sanitize_args(str(name or ""), args)
             dropped_args = sanitized["dropped"]
             applied_aliases = sanitized["aliases"]
-            if sanitized["missing"]:
+            if sanitized["missing"] or sanitized.get("errors"):
                 output = register.arg_error_message(str(name or ""), sanitized)
                 outcome = "invalid_arguments"
-                log.error("工具 %s 参数缺失: %s", name, sanitized["missing"])
+                log.error(
+                    "工具 %s 参数不合法: 缺失=%s 校验=%s",
+                    name, sanitized["missing"], sanitized.get("errors"),
+                )
             else:
                 args = sanitized["args"]
                 if dropped_args or applied_aliases:
@@ -1396,7 +1399,8 @@ class LLM:
                     outcome = "invalid_arguments"
                     log.error("工具 %s 参数错误: %s", name, e)
                 except Exception as e:
-                    output = f"工具执行错误: {e}"
+                    # 异常原文回喂但头尾限额：超长 traceback 不撑爆上下文，头尾保留定位信息
+                    output = f"工具执行错误: {register.truncate_error_text(e)}"
                     outcome = "execution_error"
                     log.error("工具 %s 执行错误: %s", name, e)
                 finally:
